@@ -25,12 +25,20 @@ asleep は、Muse の VM に届かないとき（休んでいる）。SDK が起
   ← {"id":2,"event":"image","url":"data:image/…"}   読めなければ url がなく、error に理由
 
 rewritten は、流した delta をつないだものと全文が食い違うとき true。
+  → {"op":"commands","commands":{"karakuri.…":{…}}}   Muse に見せるコマンド。最初の 1 回を待ってからつなぐ。変わったら、返事の途中を避けてつなぎ直す
+  ← {"event":"registered","ok":true}            Muse が登録を受け付けた。false なら断られたか、大きすぎる
+  → {"id":3,"op":"measure","commands":{…}}      登録のメッセージ全体の大きさを測る（登録はしない）
+  ← {"id":3,"event":"measured","bytes":1234,"limit":262144}
+  ← {"event":"command","call":"…","name":"karakuri.…","params":{…}}   Muse がコマンドを呼んだ
+  → {"op":"answer","call":"…","ok":true,"payload":{…}}                 失敗なら ok が false で、error に理由
+
 標準入力が閉じたら終わる。記録は標準エラーに出し、本文とトークンは書かない。
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import contextvars
 import fcntl
 import hashlib
@@ -40,11 +48,14 @@ import os
 import re
 import sys
 import time
+import uuid
 from urllib.parse import quote
 
 # SDK の版は固定してあるので、返事を見分ける内部の部品もそのまま使う（send_and_wait は全文がそろうまで返さない）
 from musegadget import __version__, config, identity, tls
-from musegadget.link_client import DeviceDescription, Header, HttpStreamError, LinkSession, Outcome, acknowledgement
+from musegadget.link_client import (
+    MAX_CONTROL_MESSAGE_BYTES, DeviceDescription, Header, HttpStreamError, LinkSession, Outcome, acknowledgement, encode_message,
+)
 from musegadget.muse_turn import _ACTIVITY_CODES, _TERMINAL_TASK_STATUSES, MuseTurn, _bare_message_id, _strip_controls
 from musegadget.service import (
     Service, _follow, _reply_text, _ReplyReader, _retrieve, _stream_problem, _wait_for_event,
@@ -62,6 +73,8 @@ HISTORY_LIMIT = 30
 NOT_READY_MS = 10 * 60_000
 REWATCH_S = (5, 300)
 MAX_WATCH = 8
+COMMAND_WAIT_S = 90
+FIRST_COMMANDS_S = 5
 MAX_IMAGE = 1_450_000  # karakuri のカードに入る大きさ（base64 で 200 万文字）
 
 
@@ -349,26 +362,89 @@ class Bridge(Service):
         self.reading: set[asyncio.Task] = set()
         self.watches: dict[str | None, tuple[asyncio.Task, asyncio.Event]] = {}
         self.locks: dict[str | None, asyncio.Lock] = {}
+        self.commands: dict = {}
+        self.told = asyncio.Event()       # 見せるコマンドが決まった
+        self.offered: dict | None = None  # 今の接続で登録したもの
+        self.ended: asyncio.Event | None = None
+        self.renewing: asyncio.Task | None = None
+        self.talking = 0                  # 送ってから返事が終わるまでの発言
+        self.calls: dict[str, concurrent.futures.Future] = {}
+        self.loop: asyncio.AbstractEventLoop | None = None
 
     def describe(self) -> DeviceDescription:
+        self.offered = self.commands
+        return self._device(self.commands)
+
+    def _device(self, commands: dict) -> DeviceDescription:
         # SDK が標準で持つシェルの実行とファイルの読み書きは登録しない
         return DeviceDescription(
             node_id=self.identity.node_id, display_name="karakuri", version=__version__,
-            model_id="karakuri-bridge", model_name="karakuri", commands={},
+            model_id="karakuri-bridge", model_name="karakuri", commands=commands,
         )
 
+    def _size(self, commands: dict) -> int:
+        """上限は道具だけでなく、登録のメッセージ全体にかかる"""
+        return len(encode_message(self._device(commands).register_message(uuid.uuid4().hex)))
+
     def run_command(self, name, params, timeout_ms=None) -> dict:
-        return {"ok": False, "error": "unknown command"}
+        """SDK が別のスレッドで呼ぶ。親に渡して答えを待つ"""
+        if self.loop is None or name not in self.commands:
+            return {"ok": False, "error": "unknown command"}
+        call, answer = uuid.uuid4().hex, concurrent.futures.Future()
+        self.calls[call] = answer
+        try:
+            self.loop.call_soon_threadsafe(self.emit, {"event": "command", "call": call, "name": name, "params": params})
+            return answer.result(COMMAND_WAIT_S)
+        except concurrent.futures.TimeoutError:
+            return {"ok": False, "error": "karakuri did not answer in time"}
+        finally:
+            self.calls.pop(call, None)
+
+    def _set_commands(self, commands) -> None:
+        self.told.set()
+        if not isinstance(commands, dict) or commands == self.commands:
+            return
+        if self._size(commands) > MAX_CONTROL_MESSAGE_BYTES:
+            # 送ると SDK がエラーにし、会話までつながらなくなる
+            self.emit({"event": "registered", "ok": False})
+            return
+        self.commands = commands
+        if self.renewing is None or self.renewing.done():
+            self.renewing = asyncio.ensure_future(self._renew())
+
+    async def _renew(self) -> None:
+        """登録は、つないだときに 1 回だけ送られる。返事やコマンドの途中を避けて、つなぎ直す"""
+        while self.talking or self.calls:
+            await asyncio.sleep(0.5)
+        if self.ended is not None and self.offered != self.commands:
+            self.ended.set()
 
     async def serve(self, session, vm, stop) -> Outcome:
         async def announce() -> None:
             await session.wait_registered()
             self.emit({"event": "state", "state": "connected", "muse": session.muse_name})
+            self.emit({"event": "registered", "ok": True})
 
+        async def relay() -> None:
+            await stop.wait()
+            ended.set()
+
+        self.loop = asyncio.get_running_loop()
+        ended = self.ended = asyncio.Event()
+        relaying = asyncio.ensure_future(relay())
+        if self.offered != self.commands:
+            ended.set()  # つなぐ準備の間に変わった
         waiting = asyncio.ensure_future(announce())
         try:
-            return await session.run(stop)
+            outcome = await session.run(ended)
+            # ペアリングが外れたときや、接続そのものを断られたときと分ける
+            if outcome is Outcome.FORBIDDEN and session._registration_error is not None and self.offered:
+                self.emit({"event": "registered", "ok": False})
+            # STOPPED を返すと、SDK はつなぎ直さない
+            return Outcome.CLOSED if outcome is Outcome.STOPPED and not stop.is_set() else outcome
         finally:
+            self.ended = None
+            relaying.cancel()
             waiting.cancel()
             waiting.add_done_callback(_retrieve)
             if not self._stop.is_set():
@@ -383,6 +459,17 @@ class Bridge(Service):
         rid, op = m.get("id"), m.get("op")
         if op == "watch":
             return self._set_watch(m.get("chats"))
+        if op == "commands":
+            return self._set_commands(m.get("commands"))
+        if op == "measure":
+            commands = m.get("commands")
+            size = {"bytes": self._size(commands), "limit": MAX_CONTROL_MESSAGE_BYTES} if isinstance(commands, dict) else {}
+            return self.emit({"id": rid, "event": "measured", **size})
+        if op == "answer":
+            answer = self.calls.get(m.get("call"))
+            if answer is not None and not answer.done():
+                answer.set_result({"ok": True, "payload": m.get("payload")} if m.get("ok") is True else {"ok": False, "error": str(m.get("error") or "failed")})
+            return
         if op == "image":
             job = asyncio.ensure_future(self._image(rid, m.get("path")))
             self.reading.add(job)
@@ -536,9 +623,13 @@ class Bridge(Service):
                 if session is None:
                     raise ChatError("no", "Muse につながりませんでした")
                 started = True
-                self.emit({"id": rid, "event": "sending"})
-                r = await chat(session, chat_id, text, on_ack,
-                               lambda t: self.emit({"id": rid, "event": "delta", "text": t}))
+                self.talking += 1
+                try:
+                    self.emit({"id": rid, "event": "sending"})
+                    r = await chat(session, chat_id, text, on_ack,
+                                   lambda t: self.emit({"id": rid, "event": "delta", "text": t}))
+                finally:
+                    self.talking -= 1
             self.emit({"id": rid, "event": "done", **r})
         except ChatError as e:
             self.emit({"id": rid, "event": "error", "sent": e.sent, "error": str(e)})
@@ -592,12 +683,19 @@ async def main() -> int:
     listening = asyncio.ensure_future(commands())
     lock = await lock_state(bridge._stop)
     try:
+        await asyncio.wait_for(bridge.told.wait(), FIRST_COMMANDS_S)
+    except asyncio.TimeoutError:
+        pass
+    try:
         await bridge.run()
     except tls.TrustStoreError as e:
         emit({"event": "state", "state": "error", "error": str(e)})
         return 1
     finally:
         listening.cancel()
+        for answer in list(bridge.calls.values()):  # 待っているスレッドを終わらせる
+            if not answer.done():
+                answer.set_result({"ok": False, "error": "karakuri is stopping"})
         watches = [t for t, _ in bridge.watches.values()]
         for job in [*bridge.jobs.values(), *bridge.reading, *watches]:
             job.cancel()

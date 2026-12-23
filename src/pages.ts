@@ -3,6 +3,7 @@ import type { MuseApp } from "./app.js";
 import { parseConfig } from "./config.js";
 import type { MuseState } from "./connection.js";
 import { MAX_ADDED } from "./chats.js";
+import { ToolPage } from "./tool-page.js";
 
 const REMOVE = "remove:";
 
@@ -19,11 +20,14 @@ const STATE: Record<MuseState, [string, UiTone]> = {
 const muted = (text: string): UiBlock => ({ type: "text", text, style: "muted" });
 
 export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler {
+  const toolPage = new ToolPage();
   const render = async (showKey = false): Promise<UiPage> => {
     const a = app();
     if (!a) return { title: "Muse", blocks: [muted("準備中です")] };
     const { config, key, status, waiting, serverError, postProblem, chats, pairCommand } = a.view();
     const bots = await a.botList();
+    const tools = a.tools();
+    const toolBlocks = tools ? await toolPage.blocks(tools, bots).catch((): UiBlock[] => [muted("道具の一覧を読めませんでした")]) : [];
     const odd = Object.entries((await a.odd()).types).sort((x, y) => y[1].at - x[1].at);
     const botName = (id: string) => bots.find((b) => b.id === id)?.name ?? id;
     const [label, tone] = STATE[status.state];
@@ -56,7 +60,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
           type: "card",
           title: "2. モデルの登録（最初の 1 回）",
           blocks: [
-            muted("設定の「モデル」で、次の値のプロバイダーとモデルを足し、Bot のモデルに選びます。モデル ID は、下の「会話」のものを、一覧から選びます。手で入力するときは compat も入れてください。Bot に道具は割り当てません。"),
+            muted("設定の「モデル」で、次の値のプロバイダーとモデルを足し、Bot のモデルに選びます。モデル ID は、下の「会話」のものを、一覧から選びます。手で入力するときは compat も入れてください。プロバイダーの「道具」は「プラグイン「Muse」に任せる」にします。"),
             {
               type: "table",
               columns: ["項目", "値"],
@@ -85,6 +89,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
               : []),
           ],
         },
+        ...toolBlocks,
         {
           type: "form",
           id: "config",
@@ -113,7 +118,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
               },
             ]
           : []),
-        muted("Bot「Muse」との会話で Muse に送るのは、あなたが書いた本文だけです。送った文は Meta に渡ります。Bot の指示・karakuri の記憶・道具は、Muse には効きません。"),
+        muted("Bot「Muse」との会話で Muse に送るのは、あなたが書いた本文だけです。送った文は Meta に渡ります。Bot の指示と karakuri の記憶は、Muse には効きません。"),
       ],
     };
   };
@@ -122,6 +127,12 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
     async action(req: UiActionRequest) {
       if (req.action === "show") return render(true);
       const a = app();
+      const tools = a?.tools();
+      const done = tools && (await toolPage.action(req, tools));
+      if (done) {
+        const toast = done.error ? { text: done.error, kind: "error" as const } : done.toast ? { text: done.toast, kind: "success" as const } : undefined;
+        return { ...(await render()), ...(toast ? { toast } : {}) };
+      }
       if (a && req.action.startsWith(REMOVE)) await a.removeChat(req.action.slice(REMOVE.length));
       if (a && req.action === "add") {
         const name = String(req.values?.name ?? "").replace(/\s+/g, " ").trim().slice(0, 40);

@@ -3,6 +3,8 @@ import { createInterface } from "node:readline";
 const out = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
 let awake = process.env.ASLEEP !== "1";
 const held = [];
+const calls = new Map();
+const LIMIT = Number(process.env.LIMIT ?? 262144);
 out({ event: "state", state: "connecting" });
 out({ event: "state", state: awake ? "connected" : "asleep", muse: "テスト" });
 const go = ({ id, text, session }) => {
@@ -10,6 +12,11 @@ const go = ({ id, text, session }) => {
   if (text.startsWith("crash")) process.exit(3);
   out({ id, event: "ack" });
   if (text.startsWith("late-crash")) process.exit(3);
+  if (text.startsWith("call ")) {
+    const [, name, ...rest] = text.split(" ");
+    calls.set(`c${id}`, (r) => out({ id, event: "done", text: JSON.stringify(r), rewritten: true }));
+    return out({ event: "command", call: `c${id}`, name, params: JSON.parse(rest.join(" ") || "{}") });
+  }
   if (text.startsWith("rewrite")) return out({ id, event: "delta", text: "下書き" }), out({ id, event: "done", text: "清書", rewritten: true });
   out({ id, event: "delta", text: "はい、" });
   out({ id, event: "delta", text: `「${text}」` });
@@ -19,6 +26,9 @@ const rl = createInterface({ input: process.stdin });
 rl.on("line", (l) => {
   const m = JSON.parse(l);
   if (m.op === "watch") return out({ event: "spoken", chat: null, last: 9, items: [{ seq: 9, id: `n${m.chats.length}`, text: "おはよう" }], odd: [{ seq: 9, id: "n", type: "card", at: 1, shape: {} }] });
+  if (m.op === "commands") return Object.keys(m.commands).length ? out({ event: "registered", ok: !JSON.stringify(m.commands).includes("REJECT") }) : undefined;
+  if (m.op === "measure") return out({ id: m.id, event: "measured", bytes: 300 + JSON.stringify(m.commands).length, limit: LIMIT });
+  if (m.op === "answer") return calls.get(m.call)?.(m);
   if (m.op === "image") return out({ id: m.id, event: "image", ...(m.path.endsWith(".png") ? { url: "data:image/png;base64,AA==" } : { error: "HTTP 404" }) });
   if (m.op === "cancel") {
     const i = held.findIndex((h) => h.id === m.id);

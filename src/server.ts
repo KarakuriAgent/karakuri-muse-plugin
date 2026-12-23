@@ -14,6 +14,8 @@ export interface ChatTable {
   find(model: unknown): MuseChat | undefined;
   /** その Bot が話した（Muse が受け付けた後に呼ぶ） */
   used(id: string, botId: string): Promise<void>;
+  /** その Bot が返事を待ち始めた。戻り値を、終わったら呼ぶ */
+  talking?(botId: string): () => void;
 }
 
 export interface ServerDeps {
@@ -72,6 +74,7 @@ export function createMuseServer(d: ServerDeps): Server {
       res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: target.id, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
     const beat = setInterval(() => res.write(": wait\n\n"), d.heartbeatMs ?? 15_000);
     res.write(": start\n\n");
+    const finished = d.chats.talking?.(claim.agentId);
     try {
       const r = await d.muse.chat({
         chat: target.chat,
@@ -95,6 +98,7 @@ export function createMuseServer(d: ServerDeps): Server {
       res.write(`data: ${JSON.stringify({ error: { message: `${(e as Error).message}。${note}` } })}\n\n`);
     } finally {
       clearInterval(beat);
+      finished?.();
       res.end();
     }
   };

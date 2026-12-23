@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 import type { Logger } from "@karakuri/plugin-sdk";
 import type { OddItem } from "./odd.js";
 import type { SpokenBatch, SpokenItem } from "./spoken.js";
+import type { CommandResult, Commands, ToolLink } from "./tools.js";
 
 export type MuseState = "stopped" | "starting" | "unpaired" | "connecting" | "asleep" | "connected" | "error";
 
@@ -46,6 +47,10 @@ export interface MuseTransport {
 }
 
 const IMAGE_WAIT_MS = 60_000;
+const MEASURE_WAIT_MS = 15_000;
+/** 橋が 1 行で受け取れるのは 1 MB まで。登録の上限（256 KB）より十分大きいものは、送らずに断る */
+const MAX_COMMANDS_LINE = 512 * 1024;
+const REGISTER_LIMIT = 256 * 1024;
 
 interface Job extends ChatRequest {
   sent: Sent;
@@ -62,11 +67,15 @@ export interface ConnectionOptions {
   onChange?(status: MuseStatus, waiting: number): void;
   /** Muse が自分から言ったこと（見たことのあるものも混ざる） */
   onSpoken?(b: SpokenBatch): void;
+  /** Muse がコマンドを呼んだ */
+  onCommand?(name: string, params: Record<string, unknown>): Promise<CommandResult>;
+  /** コマンドの登録を、Muse が受け付けたか */
+  onRegistered?(ok: boolean): void;
   /** 落ちたときに起動し直すまで。既定は 5 秒から 5 分まで延ばす */
   retryMs?: [number, number];
 }
 
-export class MuseConnection implements MuseTransport {
+export class MuseConnection implements MuseTransport, ToolLink {
   private child: ChildProcess | undefined;
   private jobs = new Map<number, Job>();
   private images = new Map<number, (url: string | undefined) => void>();
@@ -76,6 +85,8 @@ export class MuseConnection implements MuseTransport {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private running = false;
   private watched: (string | null)[] = [];
+  private sizes = new Map<number, (r: { bytes: number; limit: number } | undefined) => void>();
+  private commands: Commands = {};
 
   constructor(private readonly o: ConnectionOptions) {}
 
@@ -153,6 +164,33 @@ export class MuseConnection implements MuseTransport {
     });
   }
 
+  measure(commands: Commands): Promise<{ bytes: number; limit: number } | undefined> {
+    const bytes = Buffer.byteLength(JSON.stringify(commands));
+    if (bytes > MAX_COMMANDS_LINE) return Promise.resolve({ bytes, limit: REGISTER_LIMIT });
+    if (!this.child) return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      const id = ++this.seq;
+      const end = (r?: { bytes: number; limit: number }) => {
+        clearTimeout(timer);
+        this.sizes.delete(id);
+        resolve(r);
+      };
+      const timer = setTimeout(end, MEASURE_WAIT_MS);
+      this.sizes.set(id, end);
+      this.write({ id, op: "measure", commands });
+    });
+  }
+
+  register(commands: Commands): void {
+    this.commands = commands;
+    this.write({ op: "commands", commands });
+  }
+
+  private async answer(call: string, name: string, params: Record<string, unknown>): Promise<void> {
+    const r: CommandResult = (await this.o.onCommand?.(name, params).catch(() => undefined)) ?? { ok: false, error: "karakuri could not handle this" };
+    this.write({ op: "answer", call, ...r });
+  }
+
   private write(m: unknown): void {
     this.child?.stdin?.write(`${JSON.stringify(m)}\n`);
   }
@@ -161,6 +199,7 @@ export class MuseConnection implements MuseTransport {
     this.set({ state: "starting" });
     const child = spawn(this.o.command, this.o.args, { env: this.o.env, stdio: ["pipe", "pipe", "pipe"] });
     this.child = child;
+    this.register(this.commands); // 橋は、これを受け取ってからつなぐ
     if (this.watched.length) this.watch(this.watched);
     let ended = false;
     const gone = (why: string) => {
@@ -185,7 +224,7 @@ export class MuseConnection implements MuseTransport {
   }
 
   private receive(line: string): void {
-    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; odd?: OddItem[]; live?: OddItem[]; users?: SpokenBatch["users"]; url?: string; last?: number };
+    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; odd?: OddItem[]; live?: OddItem[]; users?: SpokenBatch["users"]; url?: string; last?: number; call?: string; name?: string; params?: Record<string, unknown>; ok?: boolean; bytes?: number; limit?: number };
     try {
       m = JSON.parse(line);
     } catch {
@@ -197,6 +236,9 @@ export class MuseConnection implements MuseTransport {
       return;
     }
     if (m.event === "spoken" && Array.isArray(m.items)) return this.o.onSpoken?.({ chat: m.chat ?? null, items: m.items, last: m.last ?? 0, odd: Array.isArray(m.odd) ? m.odd : [], live: Array.isArray(m.live) ? m.live : [], users: Array.isArray(m.users) ? m.users : [] });
+    if (m.event === "command" && m.call && m.name) return void this.answer(m.call, m.name, m.params ?? {});
+    if (m.event === "registered") return this.o.onRegistered?.(m.ok === true);
+    if (m.event === "measured" && m.id !== undefined) return this.sizes.get(m.id)?.(m.bytes === undefined || m.limit === undefined ? undefined : { bytes: m.bytes, limit: m.limit });
     if (m.event === "image" && m.id !== undefined) {
       if (!m.url) this.o.logger.warn("muse image not loaded", { reason: m.error });
       return this.images.get(m.id)?.(m.url);
@@ -221,6 +263,7 @@ export class MuseConnection implements MuseTransport {
 
   private failAll(why: string): void {
     for (const end of [...this.images.values()]) end(undefined);
+    for (const end of [...this.sizes.values()]) end(undefined);
     for (const j of [...this.jobs.values()]) j.reject(new MuseError(j.sent, why));
   }
 

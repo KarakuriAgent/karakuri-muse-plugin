@@ -228,3 +228,79 @@ for n in range(len(grown) + 1):  # 少しずつ届いても、目印を途中ま
     sent = now
 assert sent == visible(grown) == "見て [1]"
 print("marks ok")
+
+
+async def commands() -> None:
+    """登録し直しは返事の途中を避け、呼び出しは親の答えを待つ"""
+    import json
+    import bridge as B
+
+    out = []
+    b = B.Bridge.__new__(B.Bridge)
+    b.identity = type("I", (), {"node_id": "n"})()
+    b._stop = asyncio.Event()
+    b.attach(out.append)
+    spec = {"karakuri.a": {"description": "あ" * 100, "required": {}, "optional": {}, "timeout_ms": 60000}}
+
+    b.handle({"id": 1, "op": "measure", "commands": {}})
+    b.handle({"id": 2, "op": "measure", "commands": spec})
+    empty, one = out[0], out[1]
+    assert empty["limit"] == B.MAX_CONTROL_MESSAGE_BYTES == 256 * 1024
+    assert one["bytes"] - empty["bytes"] == len(json.dumps(spec, separators=(",", ":"))) - 2, out  # 日本語は 1 文字 6 バイト
+    out.clear()
+
+    class Session:
+        muse_name = "テスト"
+
+        def __init__(self, outcome=None):
+            self.outcome = outcome
+            self._registration_error = ConnectionError("rejected") if outcome else None
+
+        async def wait_registered(self):
+            if self.outcome:
+                raise self._registration_error
+
+        async def run(self, stop):
+            if self.outcome:
+                return self.outcome
+            await stop.wait()
+            return B.Outcome.STOPPED
+
+    big = {f"karakuri.a{i}": spec["karakuri.a"] for i in range(500)}
+    b.handle({"op": "commands", "commands": big})
+    assert out == [{"event": "registered", "ok": False}] and b.commands == {}, "大きすぎるものは送らない"
+    out.clear()
+
+    stop = asyncio.Event()
+    assert b.describe().commands == {}
+    serving = asyncio.ensure_future(b.serve(Session(), None, stop))
+    await asyncio.sleep(0.05)
+    b.talking = 1
+    b.handle({"op": "commands", "commands": spec})
+    await asyncio.sleep(0.7)
+    assert not serving.done(), "返事の途中では、つなぎ直さない"
+    b.talking = 0
+    assert await asyncio.wait_for(serving, 2) is B.Outcome.CLOSED, "SDK がつなぎ直す終わり方にする"
+    assert b.describe().commands == spec
+
+    out.clear()
+    serving = asyncio.ensure_future(b.serve(Session(), None, stop))
+    await asyncio.sleep(0.05)
+    assert {"event": "registered", "ok": True} in out
+    running = asyncio.get_running_loop().run_in_executor(None, b.run_command, "karakuri.a", {"q": 1})
+    while not (asked := [m for m in out if m["event"] == "command"]):
+        await asyncio.sleep(0.01)
+    assert asked[0]["name"] == "karakuri.a" and asked[0]["params"] == {"q": 1}
+    b.handle({"op": "answer", "call": asked[0]["call"], "ok": True, "payload": {"x": 1}})
+    assert await running == {"ok": True, "payload": {"x": 1}} and not b.calls
+    assert b.run_command("system.run", {})["ok"] is False
+    stop.set()
+    assert await asyncio.wait_for(serving, 2) is B.Outcome.STOPPED
+
+    out.clear()
+    assert await b.serve(Session(B.Outcome.FORBIDDEN), None, asyncio.Event()) is B.Outcome.FORBIDDEN
+    assert {"event": "registered", "ok": False} in out and {"event": "registered", "ok": True} not in out
+
+
+asyncio.run(commands())
+print("commands ok")

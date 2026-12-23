@@ -21,7 +21,7 @@ const plugin: KarakuriPlugin = {
     const a = app;
     if (!a) return;
     unsubscribe = rt.events.subscribe((e) => a.onEvent(e));
-    await a.start(rt.bots);
+    await a.start(rt.bots, rt.tools);
   },
 
   stop() {
