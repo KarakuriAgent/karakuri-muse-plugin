@@ -27,6 +27,16 @@ describe("コマンドの形", () => {
     expect(toSpec(tool("a", { inputSchema: { properties: { q: { $ref: "#/x" } } } }))).toContain("複雑");
   });
 
+  it("同じ定義の中の参照は展開し、自分を指すものは断る", () => {
+    const refs = (defs: object) => toSpec(tool("a", { inputSchema: { type: "object", $defs: defs, required: ["f"], properties: { f: { $ref: "#/$defs/F", description: "絞り込み" }, l: { type: "array", items: { $ref: "#/$defs/F" } } } } }));
+    expect(refs({ F: { type: "object", description: "元", properties: { n: { type: "integer" } } } })).toMatchObject({
+      required: { f: { type: "object", description: '絞り込み\nSchema: {"properties":{"n":{"type":"integer"}}}' } },
+      optional: { l: { type: "array", description: expect.stringContaining('"n":{"type":"integer"}') } },
+    });
+    expect(refs({ F: { type: "object", properties: { child: { $ref: "#/$defs/F" } } } })).toContain("複雑");
+    expect(refs({})).toContain("複雑");
+  });
+
   it("名前を SDK の形にそろえ、重なるものは選べない", () => {
     expect(commandName("svc__Get-Item")).toBe("karakuri.svc__get_item");
     expect(commandName("1st")).toBe("karakuri.t_1st");

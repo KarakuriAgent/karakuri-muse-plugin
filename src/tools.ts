@@ -80,10 +80,34 @@ function param(schema: unknown): Param | undefined {
   return { type, description: [typeof description === "string" ? cut(description, MAX_SCHEMA_TEXT) : "", more].filter(Boolean).join("\n") };
 }
 
+/** 同じ定義の中を指す $ref を、中身に置き換える。自分を指すものや外を指すもの、大きくなりすぎるものは undefined */
+function inline(v: unknown, root: Record<string, unknown>, within: readonly string[] = [], left = { n: 5_000 }): unknown {
+  if (--left.n < 0) return undefined;
+  if (Array.isArray(v)) {
+    const xs = v.map((x) => inline(x, root, within, left));
+    return xs.includes(undefined) ? undefined : xs;
+  }
+  if (!isObj(v)) return v;
+  const { $ref: ref, ...rest } = v;
+  if (typeof ref === "string") {
+    if (!ref.startsWith("#/") || within.includes(ref)) return undefined;
+    const target = ref.slice(2).split("/").reduce<unknown>((o, k) => (isObj(o) ? o[k.replaceAll("~1", "/").replaceAll("~0", "~")] : undefined), root);
+    const body = isObj(target) ? inline(target, root, [...within, ref], left) : undefined;
+    const own = inline(rest, root, within, left);
+    return isObj(body) && isObj(own) ? { ...body, ...own } : undefined;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (v === root && (k === "$defs" || k === "definitions")) continue;
+    if ((out[k] = inline(x, root, within, left)) === undefined) return undefined;
+  }
+  return out;
+}
+
 /** 引数の形を直す。直せなければ理由 */
 export function toSpec(t: PluginToolSummary): CommandSpec | string {
-  const schema = t.inputSchema;
-  if (schema.$defs || schema.definitions || JSON.stringify(schema).includes('"$ref"')) return "引数の形が複雑で、Muse に伝えられません";
+  const schema = inline(t.inputSchema, t.inputSchema);
+  if (!isObj(schema)) return "引数の形が複雑で、Muse に伝えられません";
   const props = isObj(schema.properties) ? schema.properties : {};
   const need = new Set(Array.isArray(schema.required) ? schema.required : []);
   const spec: CommandSpec = { description: cut(t.description || t.label || t.name, MAX_DESCRIPTION), required: {}, optional: {}, timeout_ms: TIMEOUT_MS };
