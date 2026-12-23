@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "py"))
-from bridge import LinkSession, _dropped, image_type, spoken, stray, unseen, users  # noqa: E402
+from bridge import LinkSession, _dropped, image_type, spoken, stray, unseen, users, visible  # noqa: E402
 
 NOW = 1_800_000_000_000
 
@@ -218,3 +218,13 @@ async def images() -> None:
 
 asyncio.run(images())
 print("images ok")
+
+mark = "\n\n[[hatch_widget:widget-1]]"
+assert visible(f"A{mark}") == "A" and visible(f"A{mark}\n\nB") == "A\n\nB" and visible(mark) == ""
+grown, sent = f"見て [1] {mark}", ""
+for n in range(len(grown) + 1):  # 少しずつ届いても、目印を途中まで出さない
+    now = visible(grown[:n], False)
+    assert now.startswith(sent) and "[[" not in now, (n, now)
+    sent = now
+assert sent == visible(grown) == "見て [1]"
+print("marks ok")

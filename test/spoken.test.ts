@@ -1,4 +1,4 @@
-import type { PluginKv, PluginPostInput, PluginPostResult, PluginPostUpdate } from "@karakuri/plugin-sdk";
+import type { PluginBotsFacade, PluginKv, PluginPostInput, PluginPostResult, PluginPostUpdate } from "@karakuri/plugin-sdk";
 import { expect, it } from "vitest";
 import { keepOdd, readOdd } from "../src/odd.js";
 import { closedChoices } from "../src/cards.js";
@@ -20,7 +20,7 @@ function rig() {
   const bots = new Map<string | null, string>([[null, "muse"], ["side", "work"]]);
   const updated: PluginPostUpdate[] = [];
   const removed: string[] = [];
-  const old: { id: string; text: string; at: string }[] = [];
+  const old: Awaited<ReturnType<PluginBotsFacade["posted"]>>["messages"] = [];
   const bots_ = {
     post: async (i: PluginPostInput) => (answer.accepted ? (posted.push(i), { ...answer, messageId: `m${posted.length}` }) : answer),
     update: async (u: PluginPostUpdate) => (updated.push(u), true),
@@ -157,7 +157,7 @@ it("選択肢・画像・リンクを、発言に添えて出す。知ってい�
     odd: [option(1), image(2), image(3, "lost.webp"), odd(4, { payload: { metadata: { display_tag: {} } } }, "message+action"), link(5), odd(6, {}, "model_lock.updated")],
   });
   expect(r.posted.map((p) => [p.text, p.card?.blocks])).toEqual([
-    ["どうする？", [{ type: "buttons", buttons: [{ label: "はい", say: true }, { label: "いいえ", say: true }] }]],
+    ["どうする？", [{ type: "choices", options: ["はい", "いいえ"] }]],
     ["画像：漫画", [{ type: "image", url: "data:image/png;base64,workspace/a.webp", alt: "漫画" }]],
     ["画像：漫画", [expect.objectContaining({ type: "text", style: "muted" })]],
     ["発言4", undefined],
@@ -257,4 +257,24 @@ it("0.4.0 で残ったものを見直す。途中で切れた確認はカード�
   await r.s.receive({ chat: null, items: [], last: 9, odd: [image(5)] });
   expect(r.updated).toHaveLength(3);
   expect(r.posted).toEqual([]);
+});
+
+it("0.4 が自前で組んだ選択肢を本体の選択肢に直し、目印を消す", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 9);
+  await r.kv.set("upgraded:main", 2);
+  const text = (t: string) => ({ type: "text" as const, text: t });
+  const list = text("・はい\n・いいえ");
+  r.old.push(
+    { id: "a", text: "どう？\n\n[[hatch_widget:widget-1]]", at: "", card: { blocks: [list, { ...text("この選択肢は、もう過ぎています"), style: "muted" }] } },
+    { id: "b", text: "次は？", at: "", card: { blocks: [list, { ...text("「はい」と答えました"), style: "muted" }] } },
+    { id: "c", text: "ほか", at: "", card: { blocks: [list] } },
+    { id: "d", text: "ふつう", at: "" },
+  );
+  await r.s.receive({ chat: null, items: [], last: 9 });
+  expect(r.updated).toEqual([
+    { botId: "muse", messageId: "a", text: "どう？", card: { blocks: [{ type: "choices", options: ["はい", "いいえ"], closed: true }] } },
+    { botId: "muse", messageId: "b", card: { blocks: [{ type: "choices", options: ["はい", "いいえ"], answer: "はい", closed: true }] } },
+  ]);
+  expect(r.removed).toEqual([]);
 });

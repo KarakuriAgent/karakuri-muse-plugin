@@ -1,7 +1,7 @@
 // Muse から届いたものを、そのチャットで話している Bot の発言として karakuri の会話に出す
 import { createHash } from "node:crypto";
 import type { Logger, PluginBotsFacade, PluginKv, PluginPostResult } from "@karakuri/plugin-sdk";
-import { type Approval, approvalsIn, approvalTitle, approvalView, closedChoices, cutApprovals, type FetchImage, merge, settledView, show, type View } from "./cards.js";
+import { type Approval, approvalsIn, approvalTitle, approvalView, closedChoices, cutApprovals, renewChoices, withoutMarks, type FetchImage, merge, settledView, show, type View } from "./cards.js";
 import { keepOdd, type OddItem } from "./odd.js";
 
 export interface SpokenItem {
@@ -39,7 +39,7 @@ const rawSeenKey = (chat: string | null) => `raw:${chat ?? "main"}`;
 const choicesKey = (chat: string | null) => `choices:${chat ?? "main"}`;
 const upgradedKey = (chat: string | null) => `upgraded:${chat ?? "main"}`;
 /** 見直しの版。対応する型を増やして、もう一度見直したいときに上げる */
-const UPGRADE = 2;
+const UPGRADE = 3;
 /** 0.4.0 が出していた文。今は確認のカードで足りる */
 const OLD_NOTE = "ほかの Muse とのやりとりで、確認が要ることがあります。Muse アプリで見てください";
 const APPROVALS = "approvals";
@@ -250,13 +250,20 @@ export class Spoken {
   /** 前の版が出した発言のうち、今は対応しているものを置き換える。会話と見直しの版ごとに 1 度だけ */
   private async upgrade({ chat, users = [], odd = [] }: SpokenBatch, botId: string): Promise<boolean> {
     if ((await this.d.kv.get(upgradedKey(chat))) === UPGRADE) return false;
-    const posted: { id: string; text: string }[] = [];
+    const posted: Awaited<ReturnType<PluginBotsFacade["posted"]>>["messages"] = [];
     let before: string | undefined;
     for (let page = 0; page < 50; page++) {
       const r = await this.d.bots.posted(botId, before);
       posted.push(...r.messages);
       if (!r.next) break;
       before = r.next;
+    }
+    for (const m of posted) {
+      const text = m.text.startsWith(RAW_HEAD) ? m.text : withoutMarks(m.text);
+      const card = renewChoices(m.card);
+      if (!card && text === m.text) continue;
+      await this.d.bots.update({ botId, messageId: m.id, ...(text && text !== m.text ? { text } : {}), ...(card ? { card } : {}) });
+      m.text = text || m.text;
     }
     // 取り寄せられなかった画像。場所は会話に残していないので、履歴にあるものだけやり直す
     for (const o of odd) {
@@ -296,7 +303,7 @@ export class Spoken {
           continue;
         }
         const row = data as { seq?: number; display_text?: string };
-        const own = type.startsWith("message+") ? posted.find((x) => x.id !== m.id && x.text === row.display_text?.trim()) : undefined;
+        const own = type.startsWith("message+") ? posted.find((x) => x.id !== m.id && x.text === withoutMarks(row.display_text ?? "")) : undefined;
         let { card } = v;
         if (v.choices) {
           const after = users.filter((u) => u.seq > (row.seq ?? 0));

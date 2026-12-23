@@ -28,20 +28,32 @@ const QUIET = new Set([
 ]);
 const QUIET_ACTIVITY = new Set(["confirm_needed", "connected"]);
 
-export const choiceButtons = (choices: string[]): PluginBlock => ({ type: "buttons", buttons: choices.map((label) => ({ label, say: true })) });
-
 /** 答え終わった選択肢。answer は、並んでいた中から選んだもの */
 export function closedChoices(choices: string[], answer?: string): PluginCard {
-  return { blocks: [{ type: "text", text: choices.map((c) => `・${c}`).join("\n") }, { type: "text", text: answer ? `「${answer}」と答えました` : "この選択肢は、もう過ぎています", style: "muted" }] };
+  return { blocks: [{ type: "choices", options: choices, ...(answer ? { answer } : {}), closed: true }] };
 }
+
+/** 0.4 が自前で組んでいた選択肢を、本体の選択肢に直す。選択肢のカードでなければ undefined */
+export function renewChoices(card: PluginCard | undefined): PluginCard | undefined {
+  const [a, b] = card?.blocks ?? [];
+  if (a?.type === "text" && b?.type === "text" && card!.blocks.length === 2 && a.text.split("\n").every((l) => l.startsWith("・"))) {
+    const answer = /^「([^]+)」と答えました$/.exec(b.text)?.[1];
+    if (answer || b.text === "この選択肢は、もう過ぎています") return closedChoices(a.text.split("\n").map((l) => l.slice(1)), answer);
+  }
+  if (a?.type === "buttons" && card!.blocks.length === 1 && a.buttons.every((x) => (x as { say?: true }).say)) return { ...card, blocks: [{ type: "choices", options: a.buttons.map((x) => x.label) }] };
+  return undefined;
+}
+
+/** 選択肢などの場所を示す、Muse の中の目印 */
+export const withoutMarks = (text: string) => text.replace(/\s*\[\[hatch_widget:[^\]\n]*\]\]/g, "").trim();
 
 async function widget(w: Obj, image: FetchImage): Promise<View | undefined> {
   const data = obj(w.data);
   if (w.kind === "option") {
-    // ボタンの文字はそのまま発言になる。切り詰められる長さのものがあれば、ボタンにしない
+    // 押すと文字がそのまま発言になる。karakuri の上限を超えるものがあれば、選択肢にしない
     const choices = [...new Set((Array.isArray(data.options) ? data.options : []).map(str))].filter(Boolean);
     if (!choices.length || choices.some((c) => c.length > 200)) return undefined;
-    return { text: `選択肢：${choices.join(" / ")}`, choices, card: { waiting: true, blocks: [choiceButtons(choices)] } };
+    return { text: `選択肢：${choices.join(" / ")}`, choices, card: { waiting: true, blocks: [{ type: "choices", options: choices }] } };
   }
   if (w.kind === "external_link") {
     const url = str(data.url);

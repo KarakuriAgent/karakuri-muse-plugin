@@ -109,12 +109,15 @@ async def chat(session, chat_id: str | None, text: str, on_ack, on_delta) -> dic
         deadline = time.monotonic() + ANSWER_WAIT_S
         while True:
             now = time.monotonic()
-            full = _reply_text(turn)
+            raw = _reply_text(turn)
+            ended = turn.settled(now) or (raw and turn.complete(now))
+            full = visible(raw, bool(ended))
             if len(full) > len(sent) and full.startswith(sent):
                 on_delta(full[len(sent):])
                 sent = full
-            if turn.settled(now) or (full and turn.complete(now)):
-                return {"text": full, "rewritten": full != sent}
+            if ended:
+                # 目印だけに書き直されたときは、流した分をそのまま返事とする
+                return {"text": full or sent, "rewritten": bool(full) and full != sent}
             if follower.done():
                 raise ChatError("yes", f"返事の途中で切れました（{_stream_problem(follower)}）")
             if now >= deadline:
@@ -225,6 +228,21 @@ def image_type(data: bytes) -> str | None:
     return "image/webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else None
 
 
+MARK = "[[hatch_widget:"
+
+
+def visible(text: str, whole: bool = True) -> str:
+    """選択肢などの場所を示す Muse の中の目印を除く。whole でなければ、目印になりうる書きかけの末尾も待つ"""
+    text = re.sub(r"\s*\[\[hatch_widget:[^\]\n]*\]\]", "", text)
+    if not whole:
+        line = text.rfind("\n") + 1
+        at = text.rfind(MARK, line)
+        if at < 0:
+            at = next((len(text) - n for n in range(len(MARK) - 1, 0, -1) if text.endswith(MARK[:n])), len(text))
+        text = text[:at]
+    return text.rstrip()
+
+
 def users(events: list) -> list[dict]:
     """持ち主の発言。選択肢に答えたかを見分けるのに使う"""
     return [{"seq": e["seq"], "text": e["display_text"] if isinstance(e.get("display_text"), str) else ""}
@@ -307,7 +325,7 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
                 break
             run = _bare_message_id(meta.get("root_message_execution_id"))
             kind, text = meta.get("message_kind"), e.get("display_text")
-            text = _strip_controls(text).strip() if isinstance(text, str) else ""
+            text = visible(_strip_controls(text)).strip() if isinstance(text, str) else ""
             public, extra = payload.get("visibility") == "public", attached(e) or asking(e)
             if not public and kind != "commentary":
                 keep(e, "message:not-public")
