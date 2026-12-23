@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ServerEvent } from "@karakuri/plugin-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { SpokenBatch } from "../src/spoken.js";
 import type { MuseChat } from "../src/chats.js";
 import { parseConfig } from "../src/config.js";
 import { MuseConnection, MuseError, type MuseStatus } from "../src/connection.js";
@@ -113,7 +114,7 @@ async function until(f: () => boolean) {
   await vi.waitFor(() => expect(f()).toBe(true), { timeout: 5_000, interval: 10 });
 }
 
-function connect(env: Record<string, string> = {}, onChange?: (s: MuseStatus, n: number) => void) {
+function connect(env: Record<string, string> = {}, onChange?: (s: MuseStatus, n: number) => void, onSpoken?: (b: SpokenBatch) => void) {
   const c = new MuseConnection({
     command: process.execPath,
     args: [fileURLToPath(new URL("./fake-bridge.mjs", import.meta.url))],
@@ -121,6 +122,7 @@ function connect(env: Record<string, string> = {}, onChange?: (s: MuseStatus, n:
     logger: silent,
     retryMs: [20, 40],
     ...(onChange ? { onChange } : {}),
+    ...(onSpoken ? { onSpoken } : {}),
   });
   c.start();
   cleanup.push(() => c.stop());
@@ -134,6 +136,14 @@ describe("接続", () => {
     const c = connect();
     await until(() => c.status().state === "connected");
     expect(await ask(c, "やあ")).toEqual({ text: "はい、「やあ」", rewritten: false });
+  });
+
+  it("見張りの結果を、控えも含めて渡す", async () => {
+    const onSpoken = vi.fn();
+    const c = connect({}, undefined, onSpoken);
+    c.watch([null]);
+    await until(() => onSpoken.mock.calls.length > 0);
+    expect(onSpoken.mock.calls[0]![0]).toMatchObject({ chat: null, last: 9, items: [{ text: "おはよう" }], odd: [{ type: "card" }] });
   });
 
   it("落ちたら、届いたかどうかを添えて失敗し、起動し直す", async () => {

@@ -1,5 +1,6 @@
 import type { PluginKv, PluginPostInput, PluginPostResult } from "@karakuri/plugin-sdk";
 import { expect, it } from "vitest";
+import { keepOdd, readOdd } from "../src/odd.js";
 import { Spoken } from "../src/spoken.js";
 
 const silent = { debug() {}, info() {}, warn() {}, error() {} };
@@ -17,7 +18,7 @@ function rig() {
   let retries = 0;
   const bots = new Map<string | null, string>([[null, "muse"], ["side", "work"]]);
   const s = new Spoken({ kv, logger: silent, botId: (chat) => bots.get(chat), retry: () => retries++, onChange() {}, retryMs: 1, post: async (i) => (answer.accepted && posted.push(i), answer) });
-  return { s, bots, posted, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries };
+  return { s, kv, bots, posted, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries };
 }
 const item = (seq: number) => ({ seq, id: `id${seq}`, text: `発言${seq}` });
 
@@ -55,4 +56,33 @@ it("それぞれのチャットの Bot に出す。まだだれも話してい�
   r.bots.set("side", "work");
   await r.s.receive({ chat: "side", items: [item(1), item(2)], last: 2 });
   expect(r.posted.map((p) => [p.botId, p.text])).toEqual([["muse", "発言1"], ["work", "発言2"]]);
+});
+
+it("出せない型は、控えを 1 度だけ残し、文字がなければその旨を出す", async () => {
+  const r = rig();
+  const odd = (seq: number) => ({ seq, id: `id${seq}`, type: "message+image/png", at: 1_000 + seq, shape: { payload: "dict" } });
+  await r.s.receive({ chat: null, items: [], last: 1, odd: [odd(1)] });
+  expect((await readOdd(r.kv)).items).toEqual([]);
+  r.answer({ accepted: false, reason: "not_allowed" });
+  const b = { chat: null, items: [{ ...item(2), text: "" }], last: 2, odd: [odd(1), odd(2)] };
+  await r.s.receive(b);
+  r.answer({ accepted: true, messageId: "m" });
+  await r.s.receive(b);
+  expect(r.texts()).toEqual([expect.stringContaining("Muse アプリで見てください")]);
+  expect(await readOdd(r.kv)).toEqual({ types: { "message+image/png": { count: 1, at: 1_002 } }, items: [{ ...odd(2), chat: null }] });
+});
+
+it("控えは、よく来る型で埋まらず、全部で 200 件まで", async () => {
+  const { kv } = rig();
+  const o = (seq: number, type: string) => ({ seq, id: "", type, at: seq, shape: "dict" });
+  await keepOdd(kv, null, [o(1, "rare")]);
+  for (let i = 0; i < 100; i += 10) await keepOdd(kv, null, Array.from({ length: 10 }, (_, n) => o(2 + i + n, "often")));
+  let log = await readOdd(kv);
+  expect(log.types.often!.count).toBe(100);
+  expect(log.items).toHaveLength(31);
+  expect(log.items[0]!.seq).toBe(101);
+  expect(log.items.at(-1)!.type).toBe("rare");
+  await keepOdd(kv, null, Array.from({ length: 300 }, (_, n) => o(200 + n, `t${n % 20}`)));
+  log = await readOdd(kv);
+  expect(log.items).toHaveLength(200);
 });

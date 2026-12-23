@@ -84,7 +84,7 @@ export function createMuseServer(d: ServerDeps): Server {
         onDelta: (text) => send({ content: text }),
       });
       if (r.rewritten) send({ content: `\n\n---\n\n（Muse が書き直した全文）\n\n${r.text}` });
-      else if (!r.text) send({ content: "（Muse の返事は空でした）" });
+      else if (!r.text) send({ content: "（文字のない返事でした。karakuri では表示できない内容かもしれないので、Muse アプリで見てください）" });
       send({}, "stop");
       res.write("data: [DONE]\n\n");
     } catch (e) {

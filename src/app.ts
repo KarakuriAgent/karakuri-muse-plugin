@@ -8,6 +8,7 @@ import { Chats, type MuseChat } from "./chats.js";
 import { type Config, DEFAULTS, findUv } from "./config.js";
 import { MuseConnection, type MuseStatus } from "./connection.js";
 import { OwnerGate } from "./gate.js";
+import { type OddLog, readOdd } from "./odd.js";
 import { createMuseServer } from "./server.js";
 import { Spoken } from "./spoken.js";
 import { runCommand, SleepCommand } from "./sleep-command.js";
@@ -58,6 +59,10 @@ export class MuseApp {
 
   async botList(): Promise<PluginBotSummary[]> {
     return (await this.bots?.list().catch(() => undefined)) ?? [];
+  }
+
+  odd(): Promise<OddLog> {
+    return readOdd(this.d.kv);
   }
 
   /** Muse が自分から言うのを見張る。もう一度呼ぶと見直す */

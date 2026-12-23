@@ -23,15 +23,30 @@ rows = [
     row(8, "assistant", "k1", "p1", "p1", kind="commentary"),
     row(9, "assistant", "r1b", "r1", "r1"),                                                 # 持ち主の発言と結び付く
 ]
-items, last = spoken(rows[::-1] + ["junk", {"seq": None}], NOW)
+items, last, odd = spoken(rows[::-1] + ["junk", {"seq": None}], NOW)
 assert [i["seq"] for i in items] == [5, 7] and last == 9, items
 assert items[0] == {"seq": 5, "id": "assistant-msg-p1", "text": "おはよう"}, items[0]
+
+assert [(o["seq"], o["type"]) for o in odd] == [(6, "delta.presentation")], odd
+assert odd[0]["shape"]["payload"]["metadata"]["client_latitude"] == "num" and "1.5" not in str(odd)
+
+picture = {**row(12, "assistant", "p4", "p4", "p4", text=""), "payload": {**rows[4]["payload"], "metadata": {"message_kind": "message", "root_message_execution_id": "p4"},
+           "attachments": [{"type": "image", "mime_type": "image/png", "url": "https://secret.example/x", "a@b.c": "秘密"}]}}
+both = {**picture, "seq": 13, "message_id": "p5", "display_text": "写真です"}
+plain = {**row(14, "assistant", "p6", "p6", "p6"), "payload": {**row(14, "assistant", "p6", "p6", "p6")["payload"], "content": [{"type": "text", "text": "x"}]}}
+items, _, odd = spoken([picture, both, plain, row(15, "assistant", "p7", "p7", "p7", kind="card")], NOW)
+assert [i["text"] for i in items] == ["", "写真です", "x"], items
+assert [(o["seq"], o["type"]) for o in odd] == [(12, "message+image/png"), (13, "message+image/png"), (15, "message:card")], odd
+assert odd[0]["shape"]["payload"]["attachments"] == [{"type": "image", "mime_type": "image/png", "url": "str", "?": "str"}]
+assert "secret" not in str(odd) and "写真" not in str(odd) and "秘密" not in str(odd)
+big = {**picture, "blob": {f"k{i}": {f"j{n}": {"x": 1} for n in range(40)} for i in range(40)}}
+assert len(str(spoken([big], NOW)[2])) < 4_000
 
 draft = row(10, "assistant", "p2", "p2", "p2", ready=False)
 after = row(11, "assistant", "p3", "p3", "p3")
 assert spoken([*rows, draft, after], NOW)[1] == 9                       # 書き終わるまで、先へ進まない
 assert spoken([*rows, {**draft, "occurred_at_ms": NOW - 3_600_000}, after], NOW)[1] == 11   # いつまでも終わらないものは飛ばす
-assert spoken([], NOW) == ([], 0)
+assert spoken([], NOW) == ([], 0, [])
 print("ok")
 
 
@@ -62,7 +77,7 @@ async def watching() -> None:
     b.handle({"op": "watch", "chats": [None]})
     await asyncio.sleep(1.3)
     assert [m["last"] for m in out] == [9], out
-    assert "latitude" not in str(out)
+    assert "1.5" not in str(out) and [o["seq"] for o in out[0]["odd"]] == [6]  # 位置の値は出さない
     signal.put_nowait("agent.status")
     signal.put_nowait("message.assistant")
     signal.put_nowait("delta.message_done")

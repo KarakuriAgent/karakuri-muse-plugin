@@ -18,7 +18,7 @@ const go = ({ id, text, session }) => {
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (l) => {
   const m = JSON.parse(l);
-  if (m.op === "watch") return out({ event: "spoken", chat: null, last: 9, items: [{ seq: 9, id: `n${m.chats.length}`, text: "おはよう" }] });
+  if (m.op === "watch") return out({ event: "spoken", chat: null, last: 9, items: [{ seq: 9, id: `n${m.chats.length}`, text: "おはよう" }], odd: [{ seq: 9, id: "n", type: "card", at: 1, shape: {} }] });
   if (m.op === "cancel") {
     const i = held.findIndex((h) => h.id === m.id);
     if (i >= 0) held.splice(i, 1), out({ id: m.id, event: "error", sent: "no", error: "待つのをやめました" });

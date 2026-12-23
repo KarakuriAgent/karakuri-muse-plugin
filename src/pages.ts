@@ -24,6 +24,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
     if (!a) return { title: "Muse", blocks: [muted("準備中です")] };
     const { config, key, status, waiting, serverError, postProblem, chats, pairCommand } = a.view();
     const bots = await a.botList();
+    const odd = Object.entries((await a.odd()).types).sort((x, y) => y[1].at - x[1].at);
     const botName = (id: string) => bots.find((b) => b.id === id)?.name ?? id;
     const [label, tone] = STATE[status.state];
     const detail = serverError ?? status.error ?? (waiting ? `起きるのを待っている発言：${waiting} 件` : status.muse);
@@ -100,6 +101,18 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
           values: { ...config },
           submit: { label: "保存", action: "save" },
         },
+        ...(odd.length
+          ? [
+              {
+                type: "card" as const,
+                title: "まだ対応していない型",
+                blocks: [
+                  muted("Muse から来たもののうち、karakuri に出せていない型です。後で対応するときの手がかりに、型・日時・ID・データの項目名だけを控えています。中身は控えていません。"),
+                  { type: "table" as const, columns: ["型", "件数", "最後に来た日時"], rows: odd.map(([t, v]) => [t, String(v.count), new Date(v.at).toLocaleString("ja-JP")]) },
+                ],
+              },
+            ]
+          : []),
         muted("Bot「Muse」との会話で Muse に送るのは、あなたが書いた本文だけです。送った文は Meta に渡ります。Bot の指示・karakuri の記憶・道具は、Muse には効きません。"),
       ],
     };

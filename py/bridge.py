@@ -18,7 +18,8 @@
 
 asleep は、Muse の VM に届かないとき（休んでいる）。SDK が起こす要求を送り、つなぎ直しを続ける。
   → {"op":"watch","chats":[null,"<uuid>"]}      Muse が自分から言ったことを見張る（null はメインチャット）。もう一度送ると見直す
-  ← {"event":"spoken","chat":null,"last":123,"items":[{"seq":120,"id":"…","text":"…"}]}
+  ← {"event":"spoken","chat":null,"last":123,"items":[{"seq":120,"id":"…","text":"…"}],
+     "odd":[{"seq":121,"id":"…","type":"…","at":0,"shape":{…}}]}   text が空なら、文字がなくて出せないもの。odd は対応していない型の控え（中身は入れない）
 
 rewritten は、流した delta をつないだものと全文が食い違うとき true。
 標準入力が閉じたら終わる。記録は標準エラーに出し、本文とトークンは書かない。
@@ -30,6 +31,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import sys
 import time
 from urllib.parse import quote
@@ -121,15 +123,57 @@ async def chat(session, chat_id: str | None, text: str, on_ack, on_delta) -> dic
             await asyncio.wait(tasks, timeout=2)
 
 
-def spoken(events: list, now_ms: float) -> tuple[list[dict], int]:
-    """履歴から、Muse が自分から言ったことだけを選ぶ。
+KIND_KEYS = ("type", "kind", "mime_type", "message_kind", "visibility", "event_name", "role")
+KIND = re.compile(r"[A-Za-z][A-Za-z0-9_./+-]{0,59}")
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,59}")
+MAX_SHAPE = 3_000
+
+
+def shape(v, depth: int = 6):
+    """データの形だけを取り出す。値は、型の名前のほかは種類（str・num など）に置き換える"""
+    if isinstance(v, dict):
+        if not depth:
+            return "dict"
+        return {(k if isinstance(k, str) and NAME.fullmatch(k) else "?"):
+                x if k in KIND_KEYS and isinstance(x, str) and KIND.fullmatch(x) else shape(x, depth - 1)
+                for k, x in list(v.items())[:40]}
+    if isinstance(v, list):
+        return [shape(v[0], depth - 1)] if v and depth else "list"
+    return "null" if v is None else "bool" if isinstance(v, bool) else "num" if isinstance(v, (int, float)) else "str"
+
+
+def small_shape(v):
+    return next((s for d in range(6, 0, -1) if len(json.dumps(s := shape(v, d))) <= MAX_SHAPE), "dict")
+
+
+def attached(v, depth: int = 6) -> str | None:
+    """文字のほかに付いているものの型。履歴の行と payload の直下の type は、発言そのものの型なので見ない"""
+    if not depth or not isinstance(v, (dict, list)):
+        return None
+    for k, x in v.items() if isinstance(v, dict) else enumerate(v):
+        if k == "metadata" or not isinstance(x, (dict, list)):
+            continue
+        if isinstance(x, dict) and k != "payload":
+            for key in ("mime_type", "type", "kind"):
+                t = x.get(key)
+                if isinstance(t, str) and KIND.fullmatch(t) and t not in ("message", "markdown") and "text" not in t:
+                    return t
+        if found := attached(x, depth - 1):
+            return found
+    return None
+
+
+def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
+    """履歴から、Muse が自分から言ったことと、対応していない型のものの控えを選ぶ。
+
+    本文が空の item は、文字がなくて出せないもの。控えには中身を入れない。
 
     自分から言ったものは、返信先（reply_to_message_id）が実行の番号と同じになる。
     話しかけられての返事は、返信先が空で、実行の番号が持ち主の発言と結び付く（2026-12-23 に実物で確かめた）。
     まだ書き終わっていないものがあれば、その手前までを見たことにする。
     """
     rows = sorted((e for e in events if isinstance(e, dict) and type(e.get("seq")) is int), key=lambda e: e["seq"])
-    asked, items, last = set(), [], 0
+    asked, items, odd, last = set(), [], [], 0
 
     def part(e, key) -> dict:
         v = e.get(key)
@@ -139,7 +183,15 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int]:
         if e.get("role") == "user":
             run = part(part(e, "payload"), "metadata").get("root_message_execution_id")
             asked |= {_bare_message_id(e.get("message_id")), _bare_message_id(run)}
+    def keep(e, kind: str) -> None:
+        at, mid = e.get("occurred_at_ms"), e.get("message_id")
+        odd.append({"seq": e["seq"], "id": mid[:200] if isinstance(mid, str) else "", "type": kind,
+                    "at": at if type(at) in (int, float) else None, "shape": small_shape(e)})
+
     for e in rows:
+        name = e.get("event_name")
+        if e.get("role") != "user" and name != "message.assistant":
+            keep(e, name if isinstance(name, str) and KIND.fullmatch(name) else "?")
         payload = part(e, "payload")
         meta = part(payload, "metadata")
         if e.get("role") == "assistant" and e.get("event_name") == "message.assistant":
@@ -147,13 +199,18 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int]:
             if e.get("display_text_ready") is False and type(at) in (int, float) and now_ms - at < NOT_READY_MS:
                 break
             run = _bare_message_id(meta.get("root_message_execution_id"))
-            text = e.get("display_text")
+            kind, text = meta.get("message_kind"), e.get("display_text")
+            text = _strip_controls(text).strip() if isinstance(text, str) else ""
+            public, extra = payload.get("visibility") == "public", attached(e)
+            if public and kind not in ("message", "commentary"):
+                keep(e, f"message:{kind if isinstance(kind, str) and KIND.fullmatch(kind) else '?'}")
+            elif public and kind == "message" and (extra or not text):
+                keep(e, f"message+{extra or 'empty'}")
             if (run and run == _bare_message_id(e.get("reply_to_message_id")) and run not in asked
-                    and meta.get("message_kind") == "message" and payload.get("visibility") == "public"
-                    and isinstance(e.get("message_id"), str) and isinstance(text, str) and text.strip()):
-                items.append({"seq": e["seq"], "id": e["message_id"], "text": _strip_controls(text).strip()})
+                    and kind == "message" and public and isinstance(e.get("message_id"), str)):
+                items.append({"seq": e["seq"], "id": e["message_id"], "text": text})
         last = e["seq"]
-    return items, last
+    return items, last, odd
 
 
 class Bridge(Service):
@@ -268,10 +325,10 @@ class Bridge(Service):
         events = result.get("chat_events") if isinstance(result, dict) else None
         if not isinstance(events, list):
             raise ValueError(f"history: HTTP {r['status']}")
-        # 履歴には位置情報なども入っている。渡すのは本文と番号だけ
-        items, last = spoken(events, time.time() * 1000)
+        # 履歴には位置情報なども入っている。渡すのは本文と番号と、データの形だけ
+        items, last, odd = spoken(events, time.time() * 1000)
         if last or not events:
-            self.emit({"event": "spoken", "chat": chat_id, "items": items, "last": last})
+            self.emit({"event": "spoken", "chat": chat_id, "items": items, "last": last, "odd": odd})
 
     async def _chat(self, rid, chat_id: str | None, text: str, hold_s: float) -> None:
         until = time.monotonic() + hold_s
