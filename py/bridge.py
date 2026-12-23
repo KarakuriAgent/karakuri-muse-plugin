@@ -9,12 +9,14 @@
   → {"id":1,"op":"chat","session":"<uuid>","text":"…","hold_s":900}   hold_s はつながるのを待つ長さ（省くと 0）
   → {"id":1,"op":"cancel"}                      待つのをやめる（Muse の作業は止まらない）
   ← {"id":1,"event":"waiting"}                  Muse が起きるのを待っている（まだ送っていない）
+  ← {"id":1,"event":"sending"}                  送り始める。これより前に落ちたら、送っていない
   ← {"id":1,"event":"ack"}                      Muse が受け付けた
   ← {"id":1,"event":"delta","text":"…"}         返事の続き
   ← {"id":1,"event":"done","text":"…","rewritten":false}
   ← {"id":1,"event":"error","sent":"no"|"unknown"|"yes","error":"…"}
-  ← {"event":"state","state":"unpaired"|"connecting"|"connected"|"error","muse":"…"}
+  ← {"event":"state","state":"unpaired"|"connecting"|"asleep"|"connected"|"error","muse":"…"}
 
+asleep は、Muse の VM に届かないとき（休んでいる）。SDK が起こす要求を送り、つなぎ直しを続ける。
 rewritten は、流した delta をつないだものと全文が食い違うとき true。
 標準入力が閉じたら終わる。記録は標準エラーに出し、本文とトークンは書かない。
 """
@@ -143,6 +145,11 @@ class Bridge(Service):
             if not self._stop.is_set():
                 self.emit({"event": "state", "state": "connecting"})
 
+    def _start_wake(self, vm, pairing, api) -> None:
+        # SDK は、VM に届かなかったときだけここを呼ぶ（502・503・504）
+        self.emit({"event": "state", "state": "asleep"})
+        super()._start_wake(vm, pairing, api)
+
     def handle(self, m: dict) -> None:
         rid, op = m.get("id"), m.get("op")
         if op == "cancel":
@@ -179,6 +186,7 @@ class Bridge(Service):
                 if session is None:
                     raise ChatError("no", "Muse につながりませんでした")
                 started = True
+                self.emit({"id": rid, "event": "sending"})
                 r = await chat(session, chat_id, text, on_ack,
                                lambda t: self.emit({"id": rid, "event": "delta", "text": t}))
             self.emit({"id": rid, "event": "done", **r})

@@ -1,0 +1,194 @@
+// Muse との接続。公式 SDK を動かす子プロセス（py/bridge.py）を持ち、1 行 1 JSON でやりとりする。
+// SDK の都合を知っているのは、このファイルと py/ だけ。
+import { type ChildProcess, spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import type { Logger } from "@karakuri/plugin-sdk";
+
+export type MuseState = "stopped" | "starting" | "unpaired" | "connecting" | "asleep" | "connected" | "error";
+
+export interface MuseStatus {
+  state: MuseState;
+  /** つながっている Muse の名前 */
+  muse?: string;
+  error?: string;
+}
+
+/** no：送っていない／unknown：届いたか分からない／yes：届いた */
+export type Sent = "no" | "unknown" | "yes";
+
+export class MuseError extends Error {
+  constructor(
+    readonly sent: Sent,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export interface ChatRequest {
+  /** サイドチャットの UUID */
+  chat: string;
+  text: string;
+  /** Muse が起きるのを待つ長さ（秒） */
+  holdSeconds: number;
+  signal?: AbortSignal;
+  onWaiting?(): void;
+  onDelta?(text: string): void;
+}
+
+export interface MuseTransport {
+  chat(req: ChatRequest): Promise<{ text: string; rewritten: boolean }>;
+  status(): MuseStatus;
+}
+
+interface Job extends ChatRequest {
+  sent: Sent;
+  waiting: boolean;
+  resolve(r: { text: string; rewritten: boolean }): void;
+  reject(e: Error): void;
+}
+
+export interface ConnectionOptions {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  logger: Logger;
+  onChange?(status: MuseStatus, waiting: number): void;
+  /** 落ちたときに起動し直すまで。既定は 5 秒から 5 分まで延ばす */
+  retryMs?: [number, number];
+}
+
+export class MuseConnection implements MuseTransport {
+  private child: ChildProcess | undefined;
+  private jobs = new Map<number, Job>();
+  private seq = 0;
+  private current: MuseStatus = { state: "stopped" };
+  private failures = 0;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private running = false;
+
+  constructor(private readonly o: ConnectionOptions) {}
+
+  status(): MuseStatus {
+    return this.current;
+  }
+
+  /** 起きるのを待っている発言の数 */
+  waiting(): number {
+    return [...this.jobs.values()].filter((j) => j.waiting).length;
+  }
+
+  /** つながるのは待たない */
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.launch();
+  }
+
+  /** 標準入力を閉じるだけにし、子は自分で片付けて終わる（SDK がトークンを交換している途中で殺さないため） */
+  stop(): void {
+    this.running = false;
+    clearTimeout(this.timer);
+    const c = this.child;
+    this.child = undefined;
+    c?.stdin?.end();
+    c?.unref();
+    this.failAll("プラグインが止まりました");
+    this.set({ state: "stopped" });
+  }
+
+  chat(req: ChatRequest): Promise<{ text: string; rewritten: boolean }> {
+    return new Promise((resolve, reject) => {
+      if (req.signal?.aborted) return reject(new MuseError("no", "待つのをやめました"));
+      if (this.current.state === "unpaired") return reject(new MuseError("no", "Muse とまだペアリングしていません。設定の「Muse」に手順があります"));
+      if (!this.child || this.current.state === "error") return reject(new MuseError("no", `Muse との接続が動いていません${this.current.error ? `（${this.current.error}）` : ""}`));
+      const id = ++this.seq;
+      const cancel = () => this.write({ id, op: "cancel" });
+      const end = () => {
+        req.signal?.removeEventListener("abort", cancel);
+        this.jobs.delete(id);
+        this.changed();
+      };
+      this.jobs.set(id, {
+        ...req,
+        sent: "no",
+        waiting: false,
+        resolve: (r) => (end(), resolve(r)),
+        reject: (e) => (end(), reject(e)),
+      });
+      req.signal?.addEventListener("abort", cancel, { once: true });
+      this.write({ id, op: "chat", session: req.chat, text: req.text, hold_s: req.holdSeconds });
+    });
+  }
+
+  private write(m: unknown): void {
+    this.child?.stdin?.write(`${JSON.stringify(m)}\n`);
+  }
+
+  private launch(): void {
+    this.set({ state: "starting" });
+    const child = spawn(this.o.command, this.o.args, { env: this.o.env, stdio: ["pipe", "pipe", "pipe"] });
+    this.child = child;
+    let ended = false;
+    const gone = (why: string) => {
+      if (ended) return;
+      ended = true;
+      if (this.child !== child) return;
+      this.child = undefined;
+      this.failAll("Muse との接続が落ちました");
+      if (!this.running) return;
+      const [min, max] = this.o.retryMs ?? [5_000, 300_000];
+      const wait = Math.min(max, min * 2 ** this.failures++);
+      this.o.logger.warn("muse bridge ended", { why, retryMs: wait });
+      this.set({ state: "error", error: this.current.state === "error" && this.current.error ? this.current.error : why });
+      this.timer = setTimeout(() => this.launch(), wait);
+    };
+    child.on("error", (e: NodeJS.ErrnoException) => gone(e.code === "ENOENT" ? `${this.o.command} が見つかりません` : e.message));
+    child.on("exit", (code, signal) => gone(`終了コード ${code ?? signal}`));
+    child.stdin!.on("error", () => {});
+    createInterface({ input: child.stdout! }).on("line", (l) => this.child === child && this.receive(l));
+    // 本文とトークンは、子が標準エラーに書かない
+    createInterface({ input: child.stderr! }).on("line", (l) => this.o.logger.debug("bridge", { line: l.slice(0, 500) }));
+  }
+
+  private receive(line: string): void {
+    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean };
+    try {
+      m = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (m.event === "state" && m.state) {
+      if (m.state === "connected") this.failures = 0;
+      this.set({ state: m.state, ...(m.muse ? { muse: m.muse } : {}), ...(m.error ? { error: m.error } : {}) });
+      return;
+    }
+    const job = m.id === undefined ? undefined : this.jobs.get(m.id);
+    if (!job) return;
+    if (m.event === "waiting") {
+      job.waiting = true;
+      job.onWaiting?.();
+      this.changed();
+    } else if (m.event === "sending") {
+      job.sent = "unknown";
+      job.waiting = false;
+      this.changed();
+    } else if (m.event === "ack") job.sent = "yes";
+    else if (m.event === "delta") job.onDelta?.(m.text ?? "");
+    else if (m.event === "done") job.resolve({ text: m.text ?? "", rewritten: m.rewritten === true });
+    else if (m.event === "error") job.reject(new MuseError(m.sent ?? job.sent, m.error ?? "失敗しました"));
+  }
+
+  private failAll(why: string): void {
+    for (const j of [...this.jobs.values()]) j.reject(new MuseError(j.sent, why));
+  }
+
+  private set(s: MuseStatus): void {
+    this.current = s;
+    this.changed();
+  }
+
+  private changed(): void {
+    this.o.onChange?.(this.current, this.waiting());
+  }
+}
