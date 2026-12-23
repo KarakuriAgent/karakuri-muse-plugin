@@ -68,7 +68,7 @@ class Bridge:
                 r["deltas"] += 1
                 r["first"] = r["first"] or at - start
                 r["streamed"] += m["text"]
-            else:
+            elif m["event"] in ("done", "error"):
                 r.update(m, end=at - start)
                 left.discard(m["id"])
         return list(got.values())
