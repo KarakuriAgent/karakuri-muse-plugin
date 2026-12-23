@@ -46,6 +46,21 @@ it("出せなかったものは見たことにせず、また試す", async () =
   expect(r.s.problem).toBeUndefined();
 });
 
+it("ネットワークで届いた文と返した文を出し、呼び直しでは増やさない", async () => {
+  const r = rig();
+  expect(await r.s.deliver({ text: "x" })).toMatchObject({ ok: false });
+  expect(await r.s.deliver({ contact: "田中" })).toMatchObject({ ok: false });
+  expect(await r.s.deliver({ contact: "田中", text: "金曜\n空いてる？" })).toMatchObject({ ok: true });
+  await r.s.deliver({ contact: "田中", text: "金曜\n空いてる？" });
+  await r.s.deliver({ contact: "田中", reply: "確認します" });
+  expect(r.posted[0]!.dedupeKey).toBe(r.posted[1]!.dedupeKey);
+  expect(r.texts()[0]).toBe("Muse ネットワークで「田中」から届きました。\n\n> 金曜\n> 空いてる？");
+  expect(r.texts()[2]).toBe("Muse が「田中」に返しました。\n\n> 確認します");
+  expect(await r.s.quote()).toContain("空いてる？");
+  r.answer({ accepted: false, reason: "not_allowed" });
+  expect(await r.s.deliver({ contact: "田中", text: "y" })).toMatchObject({ ok: false, error: expect.stringContaining("main chat") });
+});
+
 it("メインチャットの発言だけを、次の返事に 1 度添える", async () => {
   const r = rig();
   for (const chat of [null, "side"]) await r.s.receive({ chat, items: [], last: 0 });

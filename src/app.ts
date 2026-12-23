@@ -110,7 +110,7 @@ export class MuseApp {
     this.config = config;
     if (old.postTo !== config.postTo) await this.spoken?.forget();
     // コマンドを変えただけなら、つなぎ直さない（待っている発言を落とさないため）
-    if (old.port === config.port && old.uv === config.uv && old.network === config.network) return this.watch();
+    if (old.port === config.port && old.uv === config.uv && old.network === config.network && !old.postTo === !config.postTo) return this.watch();
     this.close();
     this.open();
   }
@@ -142,13 +142,18 @@ export class MuseApp {
       runCommand(this.config.sleepCommand, logger);
     });
     const pass = ["HOME", "USER", "PATH", "LANG", "TMPDIR"].flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : []));
+    const commands = [...(this.config.network ? ["karakuri.report"] : []), ...(this.config.postTo ? ["karakuri.deliver"] : [])];
     const connection = new MuseConnection({
       command: findUv(this.config.uv),
       args: ["run", "--quiet", "--script", script("bridge.py")],
-      env: { ...Object.fromEntries(pass), MUSEGADGET_STATE_DIR: this.d.stateDir, ...(this.config.network ? { MUSE_NETWORK: "1" } : {}) },
+      env: { ...Object.fromEntries(pass), MUSEGADGET_STATE_DIR: this.d.stateDir, MUSE_COMMANDS: commands.join(",") },
       logger,
       onCommand: (name, params) =>
-        name === "karakuri.report" && this.config.network && this.desk ? this.desk.report(params) : { ok: false, error: "unknown command" },
+        name === "karakuri.report" && this.config.network && this.desk
+          ? this.desk.report(params)
+          : name === "karakuri.deliver" && this.config.postTo && this.spoken
+            ? this.spoken.deliver(params)
+            : { ok: false, error: "unknown command" },
       onSpoken: (b) => void this.spoken?.receive(b),
       onChange: (s, waiting) => {
         sleep.update(s.state, waiting);

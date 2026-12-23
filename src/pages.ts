@@ -9,9 +9,13 @@ const STOP = "relay-stop:";
 
 /** Muse に覚えてもらう文。README にも同じものを載せる */
 export const MEMORY_TEXT = [
-  "Muse ネットワークで相手から先にメッセージが届いたら、",
-  "メインチャットで、相手の名前と本文をそのまま私に知らせる。",
-  "私が頼むまで、相手に返事をしない。",
+  "Muse ネットワークで相手からメッセージが届いたら、返事をする前に、",
+  "機器 karakuri のコマンド karakuri.deliver を呼んで私に知らせる。",
+  "contact に相手の名前、text に相手の文をそのまま入れる。",
+  "私が頼むまで、相手に返事をしない。返事をしたときは、もう一度呼び、",
+  "contact に相手の名前、reply に返した文をそのまま入れる。",
+  "[karakuri からの取り次ぎの依頼] への返事は、karakuri.report で知らせる。",
+  "コマンドを呼べないときは、メインチャットで知らせる。",
 ].join("\n");
 
 const STATE: Record<MuseState, [string, UiTone]> = {
@@ -111,7 +115,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
           type: "card",
           title: "届いたメッセージを知らせてもらう（任意）",
           blocks: [
-            muted("知り合いから Muse ネットワークで先に届いたメッセージを、Muse に知らせてもらうための文です。Muse アプリのメモリに貼り付けるか、Muse に「覚えておいて」と送ってください。上の「Muse が自分から言ったことを出す Bot」を選んでおくと、karakuri にも出ます。"),
+            muted("知り合いから Muse ネットワークで届いたメッセージと、Muse が返した文を、karakuri に渡してもらうための文です。先に「Muse が自分から言ったことを出す Bot」を選んで保存し、Muse アプリのメモリに貼り付けてください。選んだ Bot に出ます。"),
             { type: "markdown", text: `\`\`\`text\n${MEMORY_TEXT}\n\`\`\`` },
           ],
         },

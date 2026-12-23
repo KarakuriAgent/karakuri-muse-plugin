@@ -17,7 +17,7 @@
   ← {"event":"state","state":"unpaired"|"connecting"|"asleep"|"connected"|"error","muse":"…"}
 
 asleep は、Muse の VM に届かないとき（休んでいる）。SDK が起こす要求を送り、つなぎ直しを続ける。
-  ← {"event":"command","call":"…","name":"karakuri.report","params":{…}}   MUSE_NETWORK=1 のときだけ
+  ← {"event":"command","call":"…","name":"karakuri.report","params":{…}}   MUSE_COMMANDS にあるものだけ
   → {"call":"…","ok":true,"payload":{…}}
   → {"op":"watch","chats":[null,"<uuid>"]}      Muse が自分から言ったことを見張る（null はメインチャット）。もう一度送ると見直す
   ← {"event":"spoken","chat":null,"last":123,"items":[{"seq":120,"id":"…","text":"…"}]}
@@ -60,8 +60,8 @@ NOT_READY_MS = 10 * 60_000
 REWATCH_S = (5, 300)
 MAX_WATCH = 8
 
-# MUSE_NETWORK=1 のときだけ、Muse に見せる
-REPORT = {
+# MUSE_COMMANDS に名前があるものだけ、Muse に見せる
+COMMANDS = {
     "karakuri.report": {
         "description": "Report the outcome of a relay request that karakuri sent you (its request_id starts with mx_). "
                        "Call it when the message was sent to the contact, when the contact replies, "
@@ -71,6 +71,16 @@ REPORT = {
             "status": {"type": "string", "description": "sent, answered, waiting_owner or failed."},
         },
         "optional": {"text": {"type": "string", "description": "The contact's reply in their own words, or the reason. Required for answered."}},
+        "timeout_ms": 10000,
+    },
+    "karakuri.deliver": {
+        "description": "Show the owner a Muse network message in karakuri. Call it when a contact's message arrives, before replying, "
+                       "and again after you reply to a contact. Not for replies to a karakuri relay request (mx_...); use karakuri.report for those.",
+        "required": {"contact": {"type": "string", "description": "The contact's display name."}},
+        "optional": {
+            "text": {"type": "string", "description": "The contact's message, word for word."},
+            "reply": {"type": "string", "description": "What you replied to the contact, word for word."},
+        },
         "timeout_ms": 10000,
     },
 }
@@ -185,19 +195,20 @@ class Bridge(Service):
         self.watches: dict[str | None, tuple[asyncio.Task, asyncio.Event]] = {}
         self.calls: dict[str, concurrent.futures.Future] = {}
         self.loop = asyncio.get_running_loop()
-        self.network = os.environ.get("MUSE_NETWORK") == "1"
+        allowed = os.environ.get("MUSE_COMMANDS", "").split(",")
+        self.commands = {k: v for k, v in COMMANDS.items() if k in allowed}
         self.locks: dict[str, asyncio.Lock] = {}
 
     def describe(self) -> DeviceDescription:
         # SDK が標準で持つシェルの実行とファイルの読み書きは登録しない
         return DeviceDescription(
             node_id=self.identity.node_id, display_name="karakuri", version=__version__,
-            model_id="karakuri-bridge", model_name="karakuri", commands=REPORT if self.network else {},
+            model_id="karakuri-bridge", model_name="karakuri", commands=self.commands,
         )
 
     def run_command(self, name, params, timeout_ms=None) -> dict:
         """SDK が別のスレッドで呼ぶ。親に渡して答えを待つ"""
-        if not self.network or name not in REPORT:
+        if name not in self.commands:
             return {"ok": False, "error": "unknown command"}
         call, answer = uuid.uuid4().hex, concurrent.futures.Future()
         self.calls[call] = answer

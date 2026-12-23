@@ -53,6 +53,8 @@ interface Job extends ChatRequest {
   reject(e: Error): void;
 }
 
+export type CommandResult = { ok: boolean; payload?: unknown; error?: string };
+
 export interface ConnectionOptions {
   command: string;
   args: string[];
@@ -60,7 +62,7 @@ export interface ConnectionOptions {
   logger: Logger;
   onChange?(status: MuseStatus, waiting: number): void;
   /** Muse が、この機器のコマンドを呼んだ */
-  onCommand?(name: string, params: Record<string, unknown>): { ok: boolean; payload?: unknown; error?: string };
+  onCommand?(name: string, params: Record<string, unknown>): CommandResult | Promise<CommandResult>;
   /** Muse が自分から言ったこと（見たことのあるものも混ざる） */
   onSpoken?(b: SpokenBatch): void;
   /** 落ちたときに起動し直すまで。既定は 5 秒から 5 分まで延ばす */
@@ -182,13 +184,13 @@ export class MuseConnection implements MuseTransport {
     }
     if (m.event === "spoken" && Array.isArray(m.items)) return this.o.onSpoken?.({ chat: m.chat ?? null, items: m.items, last: m.last ?? 0 });
     if (m.event === "command" && m.call && m.name) {
-      let r: ReturnType<NonNullable<ConnectionOptions["onCommand"]>>;
-      try {
-        r = this.o.onCommand?.(m.name, m.params ?? {}) ?? { ok: false, error: "unknown command" };
-      } catch {
-        r = { ok: false, error: "command failed" };
-      }
-      return this.write({ call: m.call, ...r });
+      const { call, name, params = {} } = m;
+      const from = this.child;
+      void Promise.resolve()
+        .then(() => this.o.onCommand?.(name, params) ?? { ok: false, error: "unknown command" })
+        .catch(() => ({ ok: false, error: "command failed" }))
+        .then((r) => this.child === from && this.write({ call, ...r }));
+      return;
     }
     const job = m.id === undefined ? undefined : this.jobs.get(m.id);
     if (!job) return;

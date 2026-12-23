@@ -228,6 +228,20 @@ async function serve(env: Record<string, string> = {}) {
   return { g, c, map, url, post };
 }
 
+it("Muse が呼んだコマンドに、処理が終わってから答える", async () => {
+  const c = new MuseConnection({
+    command: process.execPath,
+    args: [new URL("./fake-bridge.mjs", import.meta.url).pathname],
+    env: {},
+    logger: silent,
+    onCommand: async (name, params) => (await new Promise((r) => setTimeout(r, 10)), { ok: true, payload: { name, ...params } }),
+  });
+  cleanup.push(() => c.stop());
+  c.start();
+  const r = await c.chat({ chat: "s", text: "command", holdSeconds: 0 });
+  expect(JSON.parse(r.text)).toEqual({ call: "c1", ok: true, payload: { name: "karakuri.deliver", contact: "x" } });
+});
+
 describe("モデルとしてのサーバー", () => {
   it("返事を順に流し、会話ごとに同じサイドチャットを使う", async () => {
     const { g, c, map, post } = await serve();
