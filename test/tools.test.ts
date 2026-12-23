@@ -197,3 +197,15 @@ it("画面で選び、上限や使えない理由が出る", async () => {
   expect(await page.action({ action: "tool:a" }, s.tools)).toEqual({ toast: "オフにしました" });
   expect(await page.action({ action: "save" }, s.tools)).toBeUndefined();
 });
+
+it("開いた道具は、押した提供元のすぐ下に出る", async () => {
+  const s = setup(["A", "B", "C"].map((p) => tool(p.toLowerCase(), { provider: p })));
+  await s.tools.start();
+  const page = new ToolPage();
+  await page.action({ action: "tools-open:B" }, s.tools);
+  const [card] = (await page.blocks(s.tools, [])) as any[];
+  const shown = card.blocks.filter((b: any) => b.type === "list" || b.type === "card").map((b: any) => (b.type === "card" ? b.title : b.items.map((i: any) => i.title).join()));
+  expect(shown).toEqual(["▶ A,▼ B", "B の道具（押すとオン・オフ）", "▶ C"]);
+  await page.action({ action: "tools-open:B" }, s.tools);
+  expect(JSON.stringify(await page.blocks(s.tools, []))).not.toContain("B の道具");
+});

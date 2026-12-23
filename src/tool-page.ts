@@ -6,6 +6,7 @@ const OPEN = "tools-open:";
 const TURN = "tool:";
 const ALL = "tools-all:";
 const NONE = "tools-none:";
+type Choice = Awaited<ReturnType<MuseTools["choices"]>>[number];
 const muted = (text: string): UiBlock => ({ type: "text", text, style: "muted" });
 
 export class ToolPage {
@@ -32,22 +33,7 @@ export class ToolPage {
           ...(problem ? [{ type: "text" as const, text: problem }] : []),
           ...(on && (!fixed || !fixed.allowed) ? [{ type: "text" as const, text: fixed ? `承認を出す Bot「${fixed.name}」が許可されていません。設定の「プラグイン」の Muse で、使ってよい Bot に足してください` : "承認を出す Bot が決まっていません。決めるまで、承認が要る道具は動かないことがあります" }] : []),
           ...(gone.length ? [muted(`今は見つからない道具：${gone.join("、")}`), { type: "buttons" as const, buttons: [{ label: "見つからないものを外す", action: "tools-gone" }] }] : []),
-          {
-            type: "list",
-            items: [...groups].map(([name, ts]) => ({ title: name, subtitle: this.open === name ? "押すと閉じます" : "押すと道具を選べます", badge: { text: `${ts.filter((t) => t.on).length} / ${ts.length}`, tone: ts.some((t) => t.on) ? ("green" as const) : ("zinc" as const) }, action: OPEN + name })),
-          },
-          ...[...groups].filter(([name]) => name === this.open).flatMap(([name, ts]): UiBlock[] => [
-            {
-              type: "list",
-              items: ts.map((t) => ({
-                title: t.label ?? t.name,
-                subtitle: t.blocked ?? (t.description.length > 120 ? `${t.description.slice(0, 120)}…` : t.description),
-                badge: t.on ? { text: "オン", tone: "green" } : t.blocked ? { text: "使えません", tone: "amber" } : { text: "オフ", tone: "zinc" },
-                ...(t.blocked && !t.on ? {} : { action: TURN + t.name }),
-              })),
-            },
-            { type: "buttons", buttons: [{ label: "すべてオン", action: ALL + name }, { label: "すべてオフ", action: NONE + name }] },
-          ]),
+          ...this.groups(groups),
           {
             type: "form",
             id: "approval",
@@ -60,6 +46,40 @@ export class ToolPage {
           },
         ],
       },
+    ];
+  }
+
+  /** 提供元の一覧。開いたものの道具は、押した行のすぐ下に出す（一覧の最後だと、開いたことに気づけない） */
+  private groups(groups: Map<string, Choice[]>): UiBlock[] {
+    const names = [...groups.keys()];
+    const row = (name: string) => {
+      const ts = groups.get(name)!;
+      const on = ts.filter((t) => t.on).length;
+      return { title: `${this.open === name ? "▼" : "▶"} ${name}`, subtitle: this.open === name ? "押すと閉じます" : "押すと道具を選べます", badge: { text: `${on} / ${ts.length}`, tone: on ? ("green" as const) : ("zinc" as const) }, action: OPEN + name };
+    };
+    const rows = (ns: string[]): UiBlock[] => (ns.length ? [{ type: "list", items: ns.map(row) }] : []);
+    const at = this.open === undefined ? -1 : names.indexOf(this.open);
+    if (at < 0) return rows(names);
+    const name = names[at]!;
+    return [
+      ...rows(names.slice(0, at + 1)),
+      {
+        type: "card",
+        title: `${name} の道具（押すとオン・オフ）`,
+        blocks: [
+          {
+            type: "list",
+            items: groups.get(name)!.map((t) => ({
+              title: t.label ?? t.name,
+              subtitle: t.blocked ?? (t.description.length > 120 ? `${t.description.slice(0, 120)}…` : t.description),
+              badge: t.on ? { text: "オン", tone: "green" } : t.blocked ? { text: "使えません", tone: "amber" } : { text: "オフ", tone: "zinc" },
+              ...(t.blocked && !t.on ? {} : { action: TURN + t.name }),
+            })),
+          },
+          { type: "buttons", buttons: [{ label: "すべてオン", action: ALL + name }, { label: "すべてオフ", action: NONE + name }] },
+        ],
+      },
+      ...rows(names.slice(at + 1)),
     ];
   }
 
