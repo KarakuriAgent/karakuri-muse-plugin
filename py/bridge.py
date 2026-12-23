@@ -17,18 +17,23 @@
   ← {"event":"state","state":"unpaired"|"connecting"|"asleep"|"connected"|"error","muse":"…"}
 
 asleep は、Muse の VM に届かないとき（休んでいる）。SDK が起こす要求を送り、つなぎ直しを続ける。
+  ← {"event":"command","call":"…","name":"karakuri.report","params":{…}}   MUSE_NETWORK=1 のときだけ
+  → {"call":"…","ok":true,"payload":{…}}
+
 rewritten は、流した delta をつないだものと全文が食い違うとき true。
 標準入力が閉じたら終わる。記録は標準エラーに出し、本文とトークンは書かない。
 """
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import fcntl
 import json
 import logging
 import os
 import sys
 import time
+import uuid
 
 # SDK の版は固定してあるので、返事を見分ける内部の部品もそのまま使う（send_and_wait は全文がそろうまで返さない）
 from musegadget import __version__, config, identity, tls
@@ -46,6 +51,21 @@ ANSWER_WAIT_S = 900
 POLL_S = 0.5
 MAX_TEXT = 32_000
 MAX_HOLD_S = 6 * 3600
+COMMAND_WAIT_S = 8
+
+# MUSE_NETWORK=1 のときだけ、Muse に見せる
+REPORT = {
+    "karakuri.report": {
+        "description": "Report the outcome of a relay request that karakuri sent you (its request_id starts with mx_). "
+                       "Call it when the contact replies, when you are waiting for the owner's confirmation, or when it could not be sent.",
+        "required": {
+            "request_id": {"type": "string", "description": "The id in the relay request, exactly as given."},
+            "status": {"type": "string", "description": "answered, waiting_owner or failed."},
+        },
+        "optional": {"text": {"type": "string", "description": "The contact's reply in their own words, or the reason. Required for answered."}},
+        "timeout_ms": 10000,
+    },
+}
 
 
 class ChatError(Exception):
@@ -119,17 +139,31 @@ class Bridge(Service):
     def attach(self, emit) -> None:
         self.emit = emit
         self.jobs: dict[object, asyncio.Task] = {}
+        self.calls: dict[str, concurrent.futures.Future] = {}
+        self.loop = asyncio.get_running_loop()
+        self.network = os.environ.get("MUSE_NETWORK") == "1"
         self.locks: dict[str, asyncio.Lock] = {}
 
     def describe(self) -> DeviceDescription:
         # SDK が標準で持つシェルの実行とファイルの読み書きは登録しない
         return DeviceDescription(
             node_id=self.identity.node_id, display_name="karakuri", version=__version__,
-            model_id="karakuri-bridge", model_name="karakuri", commands={},
+            model_id="karakuri-bridge", model_name="karakuri", commands=REPORT if self.network else {},
         )
 
     def run_command(self, name, params, timeout_ms=None) -> dict:
-        return {"ok": False, "error": "unknown command"}
+        """SDK が別のスレッドで呼ぶ。親に渡して答えを待つ"""
+        if not self.network or name not in REPORT:
+            return {"ok": False, "error": "unknown command"}
+        call, answer = uuid.uuid4().hex, concurrent.futures.Future()
+        self.calls[call] = answer
+        try:
+            self.loop.call_soon_threadsafe(self.emit, {"event": "command", "call": call, "name": name, "params": params})
+            return answer.result(COMMAND_WAIT_S)
+        except concurrent.futures.TimeoutError:
+            return {"ok": False, "error": "karakuri did not answer in time; try again"}
+        finally:
+            self.calls.pop(call, None)
 
     async def serve(self, session, vm, stop) -> Outcome:
         async def announce() -> None:
@@ -151,6 +185,11 @@ class Bridge(Service):
         super()._start_wake(vm, pairing, api)
 
     def handle(self, m: dict) -> None:
+        if "call" in m:
+            answer = self.calls.get(m["call"])
+            if answer is not None and not answer.done():
+                answer.set_result({k: m[k] for k in ("ok", "payload", "error") if k in m})
+            return
         rid, op = m.get("id"), m.get("op")
         if op == "cancel":
             if rid in self.jobs:

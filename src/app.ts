@@ -5,8 +5,9 @@ import type { Server } from "node:http";
 import { fileURLToPath } from "node:url";
 import type { Logger, PluginKv, PluginSecrets, ServerEvent } from "@karakuri/plugin-sdk";
 import { type Config, DEFAULTS, findUv } from "./config.js";
-import { MuseConnection, type MuseStatus } from "./connection.js";
+import { MuseConnection, MuseError, type MuseStatus } from "./connection.js";
 import { OwnerGate } from "./gate.js";
+import { type Relay, RelayDesk } from "./network.js";
 import { createMuseServer } from "./server.js";
 import { runCommand, SleepCommand } from "./sleep-command.js";
 
@@ -29,6 +30,7 @@ export class MuseApp {
   private connection: MuseConnection | undefined;
   private server: Server | undefined;
   private serverError: string | undefined;
+  private desk: RelayDesk | undefined;
 
   constructor(private readonly d: AppDeps) {}
 
@@ -37,7 +39,30 @@ export class MuseApp {
     this.key = (await this.d.secrets.get("api-key")) ?? "";
     if (!this.key) await this.d.secrets.set("api-key", (this.key = randomBytes(24).toString("base64url")));
     mkdirSync(this.d.stateDir, { recursive: true, mode: 0o700 });
+    const desk = new RelayDesk({
+      kv: this.d.kv,
+      muse: {
+        status: () => this.connection?.status() ?? { state: "stopped" },
+        chat: (r) => (this.connection ? this.connection.chat(r) : Promise.reject(new MuseError("no", "Muse との接続が動いていません"))),
+      },
+      logger: this.d.logger,
+      onChange: () => this.d.onChange(),
+    });
+    await desk.load();
+    this.desk = desk;
     this.open();
+  }
+
+  relayDesk(): RelayDesk | undefined {
+    return this.desk;
+  }
+
+  settings(): Config {
+    return this.config;
+  }
+
+  relays(): Relay[] {
+    return this.desk?.list() ?? [];
   }
 
   stop(): void {
@@ -53,7 +78,7 @@ export class MuseApp {
     await this.d.kv.set("config", config);
     this.config = config;
     // コマンドを変えただけなら、つなぎ直さない（待っている発言を落とさないため）
-    if (old.port === config.port && old.uv === config.uv) return;
+    if (old.port === config.port && old.uv === config.uv && old.network === config.network) return;
     this.stop();
     this.open();
   }
@@ -86,8 +111,10 @@ export class MuseApp {
     const connection = new MuseConnection({
       command: findUv(this.config.uv),
       args: ["run", "--quiet", "--script", script("bridge.py")],
-      env: { ...Object.fromEntries(pass), MUSEGADGET_STATE_DIR: this.d.stateDir },
+      env: { ...Object.fromEntries(pass), MUSEGADGET_STATE_DIR: this.d.stateDir, ...(this.config.network ? { MUSE_NETWORK: "1" } : {}) },
       logger,
+      onCommand: (name, params) =>
+        name === "karakuri.report" && this.config.network && this.desk ? this.desk.report(params) : { ok: false, error: "unknown command" },
       onChange: (s, waiting) => {
         sleep.update(s.state, waiting);
         this.d.onChange();

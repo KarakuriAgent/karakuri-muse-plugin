@@ -2,7 +2,10 @@ import type { PluginPageHandler, UiActionRequest, UiBlock, UiPage, UiTone } from
 import type { MuseApp } from "./app.js";
 import { parseConfig } from "./config.js";
 import type { MuseState } from "./connection.js";
+import { STATE_LABEL } from "./network.js";
 import { MODEL_ID } from "./server.js";
+
+const STOP = "relay-stop:";
 
 const STATE: Record<MuseState, [string, UiTone]> = {
   stopped: ["止まっています", "zinc"],
@@ -21,6 +24,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
     const a = app();
     if (!a) return { title: "Muse", blocks: [muted("準備中です")] };
     const { config, key, status, waiting, serverError, pairCommand } = a.view();
+    const relays = a.relays().slice(0, 10);
     const [label, tone] = STATE[status.state];
     const detail = serverError ?? status.error ?? (waiting ? `起きるのを待っている発言：${waiting} 件` : status.muse);
     return {
@@ -75,13 +79,39 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
               type: "text",
               hint: "送りたい発言があるのに Muse が休んでいるとき、1 回だけ実行します。必要に応じて、通知を送るなどの処理に使えます",
             },
+            { name: "network", label: "Muse ネットワークの取り次ぎを使う", type: "boolean", hint: "ほかの Bot が、道具「muse_network」で、つながっている相手への伝言をあなたの Muse に頼めるようになります" },
+            { name: "fromSchedule", label: "予定から始まったときも、取り次ぎを許す", type: "boolean" },
+            { name: "fromEvents", label: "外からの知らせから始まったときも、取り次ぎを許す", type: "boolean", hint: "本人以外が書いた文をきっかけに、ほかの人へ送られることがあります" },
+            { name: "fromChannels", label: "外部チャットから始まったときも、取り次ぎを許す", type: "boolean", hint: "同じく、本人以外の文がきっかけになります" },
+            { name: "fromBots", label: "ほかの Bot から始まったときも、取り次ぎを許す", type: "boolean" },
             { name: "port", label: "ポート", type: "number", hint: "変えたら、プロバイダーの URL も直してください" },
             { name: "uv", label: "uv の場所", type: "text", hint: "空なら自動で探します" },
           ],
           values: { ...config },
           submit: { label: "保存", action: "save" },
         },
-        muted("Muse に送るのは、あなたが書いた本文だけです。送った文は Meta に渡ります。Bot の指示・karakuri の記憶・道具は、Muse には効きません。"),
+        ...(config.network
+          ? [
+              muted(
+                "取り次ぎは、最初は毎回あなたの承認が要ります（道具の権限で変えられます）。許可や自動判定にすると、文面を見ないまま送られることがあり、送ったものは取り消せません。Muse が、あなたとのほかの会話で知ったことを相手に伝えるおそれもあります。",
+              ),
+            ]
+          : []),
+        ...(relays.length
+          ? [
+              {
+                type: "card" as const,
+                title: "取り次ぎの記録",
+                blocks: relays.flatMap((r): UiBlock[] => [
+                  { type: "list", items: [{ title: `${r.contact}：${r.message.slice(0, 80)}`, subtitle: [STATE_LABEL[r.state], r.text?.slice(0, 200)].filter(Boolean).join("\n") }] },
+                  ...(["answered", "failed", "expired"].includes(r.state)
+                    ? []
+                    : [{ type: "buttons" as const, buttons: [{ label: r.state === "waiting_muse" ? "取り消す" : "待つのをやめる", action: STOP + r.id }] }]),
+                ]),
+              },
+            ]
+          : []),
+        muted("Bot「Muse」との会話で Muse に送るのは、あなたが書いた本文だけです。送った文は Meta に渡ります。Bot の指示・karakuri の記憶・道具は、Muse には効きません。"),
       ],
     };
   };
@@ -90,6 +120,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
     async action(req: UiActionRequest) {
       if (req.action === "show") return render(true);
       const a = app();
+      if (a && req.action.startsWith(STOP)) a.relayDesk()?.cancel(req.action.slice(STOP.length));
       if (req.action !== "save" || !a) return render();
       const c = parseConfig(req.values ?? {});
       if (typeof c === "string") return { ...render(), toast: { text: c, kind: "error" } };

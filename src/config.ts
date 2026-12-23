@@ -1,7 +1,17 @@
 import { existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
 
-export interface Config {
+export interface NetworkConfig {
+  /** Muse ネットワークの取り次ぎを使う */
+  network: boolean;
+  /** 本人の発言以外から始まった実行にも許すか */
+  fromSchedule: boolean;
+  fromEvents: boolean;
+  fromChannels: boolean;
+  fromBots: boolean;
+}
+
+export interface Config extends NetworkConfig {
   /** モデルの接続先として開くポート（127.0.0.1 だけ） */
   port: number;
   /** uv の場所。空なら探す */
@@ -10,7 +20,7 @@ export interface Config {
   sleepCommand: string;
 }
 
-export const DEFAULTS: Config = { port: 18917, uv: "", sleepCommand: "" };
+export const DEFAULTS: Config = { port: 18917, uv: "", sleepCommand: "", network: false, fromSchedule: false, fromEvents: false, fromChannels: false, fromBots: false };
 
 /** 裏で動くサーバーの PATH には、Homebrew などの場所が入っていないことがある */
 export function findUv(set: string): string {
@@ -29,5 +39,6 @@ export function parseConfig(v: Record<string, unknown>): Config | string {
   if (uv && !existsSync(uv)) return "uv がその場所にありません";
   const sleepCommand = text("sleepCommand");
   if (sleepCommand.length > 2_000) return "コマンドが長すぎます";
-  return { port, uv, sleepCommand };
+  const on = (k: string) => v[k] === true;
+  return { port, uv, sleepCommand, network: on("network"), fromSchedule: on("fromSchedule"), fromEvents: on("fromEvents"), fromChannels: on("fromChannels"), fromBots: on("fromBots") };
 }

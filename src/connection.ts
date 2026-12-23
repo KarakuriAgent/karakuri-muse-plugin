@@ -33,6 +33,10 @@ export interface ChatRequest {
   holdSeconds: number;
   signal?: AbortSignal;
   onWaiting?(): void;
+  /** 送り始める */
+  onSending?(): void;
+  /** Muse が受け付けた */
+  onAck?(): void;
   onDelta?(text: string): void;
 }
 
@@ -54,6 +58,8 @@ export interface ConnectionOptions {
   env: Record<string, string>;
   logger: Logger;
   onChange?(status: MuseStatus, waiting: number): void;
+  /** Muse が、この機器のコマンドを呼んだ */
+  onCommand?(name: string, params: Record<string, unknown>): { ok: boolean; payload?: unknown; error?: string };
   /** 落ちたときに起動し直すまで。既定は 5 秒から 5 分まで延ばす */
   retryMs?: [number, number];
 }
@@ -152,7 +158,7 @@ export class MuseConnection implements MuseTransport {
   }
 
   private receive(line: string): void {
-    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean };
+    let m: { id?: number; call?: string; name?: string; params?: Record<string, unknown>; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean };
     try {
       m = JSON.parse(line);
     } catch {
@@ -163,6 +169,15 @@ export class MuseConnection implements MuseTransport {
       this.set({ state: m.state, ...(m.muse ? { muse: m.muse } : {}), ...(m.error ? { error: m.error } : {}) });
       return;
     }
+    if (m.event === "command" && m.call && m.name) {
+      let r: ReturnType<NonNullable<ConnectionOptions["onCommand"]>>;
+      try {
+        r = this.o.onCommand?.(m.name, m.params ?? {}) ?? { ok: false, error: "unknown command" };
+      } catch {
+        r = { ok: false, error: "command failed" };
+      }
+      return this.write({ call: m.call, ...r });
+    }
     const job = m.id === undefined ? undefined : this.jobs.get(m.id);
     if (!job) return;
     if (m.event === "waiting") {
@@ -172,9 +187,12 @@ export class MuseConnection implements MuseTransport {
     } else if (m.event === "sending") {
       job.sent = "unknown";
       job.waiting = false;
+      job.onSending?.();
       this.changed();
-    } else if (m.event === "ack") job.sent = "yes";
-    else if (m.event === "delta") job.onDelta?.(m.text ?? "");
+    } else if (m.event === "ack") {
+      job.sent = "yes";
+      job.onAck?.();
+    } else if (m.event === "delta") job.onDelta?.(m.text ?? "");
     else if (m.event === "done") job.resolve({ text: m.text ?? "", rewritten: m.rewritten === true });
     else if (m.event === "error") job.reject(new MuseError(m.sent ?? job.sent, m.error ?? "失敗しました"));
   }

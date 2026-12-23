@@ -290,7 +290,7 @@ describe("モデルとしてのサーバー", () => {
 });
 
 it("設定の値を確かめる", () => {
-  expect(parseConfig({ port: 18917, uv: "", sleepCommand: " x " })).toEqual({ port: 18917, uv: "", sleepCommand: "x" });
+  expect(parseConfig({ port: 18917, uv: "", sleepCommand: " x " })).toMatchObject({ port: 18917, uv: "", sleepCommand: "x", network: false, fromSchedule: false });
   expect(parseConfig({ port: 80 })).toContain("ポート");
   expect(parseConfig({ port: 18917, uv: "/no/uv" })).toContain("uv");
 });
