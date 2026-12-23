@@ -20,7 +20,13 @@ const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const pathOf = (v: unknown): string => str(v).replace(/^sandbox:\/\//, "");
 
 /** 中身を見て、会話に出さなくてよいと分かったもの。設定の画面で件数だけ見られる */
-const QUIET = new Set(["model_lock.updated", "service.notice", "task.status:pending_init", "peer.contact_updated"]);
+const QUIET = new Set([
+  "model_lock.updated", "service.notice", "sessions.updated", "chat.seen", "node.connected", "node.disconnected",
+  "peer.contact_updated", "peer.grant_updated", "task.status:pending_init",
+  // 確認が起きた・済んだという知らせ。中身は approvals.snapshot で届き、そちらをカードにする
+  "agent.status:needs_approval", "task.status:background_pending_user_confirmation", "task.status:user_confirmed",
+]);
+const QUIET_ACTIVITY = new Set(["confirm_needed", "connected"]);
 
 export const choiceButtons = (choices: string[]): PluginBlock => ({ type: "buttons", buttons: choices.map((label) => ({ label, say: true })) });
 
@@ -71,8 +77,7 @@ export function merge(views: View[]): View {
 export async function show(type: string, data: unknown, image: FetchImage): Promise<Shown> {
   if (QUIET.has(type)) return "quiet";
   const payload = obj(obj(data).payload);
-  // 中身は ID だけで、答えたかも分からないので、待っている印は付けない
-  if (type === "peer.activity_added" && payload.kind === "confirm_needed") return { text: "ほかの Muse とのやりとりで、確認が要ることがあります。Muse アプリで見てください" };
+  if (type === "peer.activity_added" && QUIET_ACTIVITY.has(str(payload.kind))) return "quiet";
   if (type === "delta.presentation") return (await widget(payload, image)) ?? "raw";
   if (Array.isArray(payload.widgets) && payload.widgets.length) {
     const views = await Promise.all(list(payload.widgets).map((w) => widget(w, image)));
@@ -106,6 +111,31 @@ export function approvalsIn(type: string, data: unknown): { full: boolean; items
   const items = status ? read(one, status === "pending") : [];
   // 待っているのに何の確認か分からないものは、届いたまま出す
   return items.length && (!items[0]!.pending || one.display) ? { full: false, items } : undefined;
+}
+
+/** 前の版が長さで切った承認の知らせから、読み切れる「待っている確認」だけを取り出す */
+export function cutApprovals(json: string): Approval[] {
+  const head = '"pending_approvals": [';
+  const from = json.indexOf(head);
+  if (from < 0) return [];
+  const found: unknown[] = [];
+  let depth = 0;
+  let start = 0;
+  let quoted = false;
+  for (let i = from + head.length; i < json.length; i++) {
+    const c = json[i];
+    if (quoted) {
+      if (c === "\\") i++;
+      else if (c === '"') quoted = false;
+    } else if (c === '"') quoted = true;
+    else if (c === "{" || c === "[") {
+      if (depth++ === 0) start = i;
+    } else if (c === "}" || c === "]") {
+      if (depth === 0) break; // 待っているものの終わり
+      if (--depth === 0) found.push(JSON.parse(json.slice(start, i + 1)));
+    }
+  }
+  return approvalsIn("approvals.snapshot", { payload: { pending_approvals: found } })!.items;
 }
 
 const titleOf = (d: Obj) => str(d.card_title) || str(d.summary_title) || str(obj(d.permission_question).text) || str(d.display_name) || "内容の分からない確認";

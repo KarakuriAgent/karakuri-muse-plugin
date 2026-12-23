@@ -463,6 +463,17 @@ class Bridge(Service):
         if last or not events or live:
             self.emit({"event": "spoken", "chat": chat_id, "items": items, "last": last, "odd": odd, "live": live, "users": users(events)})
 
+    @staticmethod
+    async def _read(session, path: str) -> tuple[int, bytes]:
+        async with session.stream_http("GET", path, headers=[Header("Accept", "*/*")], max_buffer_bytes=MAX_IMAGE) as stream:
+            data = b""
+            if stream.status == 200:
+                async for chunk in stream:
+                    data += chunk
+                    if len(data) > MAX_IMAGE:
+                        raise ValueError("too large")
+            return stream.status, data
+
     async def _image(self, rid, path) -> None:
         """Muse の VM の中の画像を読む。読むだけで、何も変えない"""
         try:
@@ -471,15 +482,14 @@ class Bridge(Service):
             session = self._routable()
             if session is None:
                 raise ConnectionError("not connected")
-            async with session.stream_http("GET", "/media/raw/" + quote(path), headers=[Header("Accept", "image/*")],
-                                           max_buffer_bytes=MAX_IMAGE) as stream:
-                if stream.status != 200:
-                    raise ValueError(f"HTTP {stream.status}")
-                data = b""
-                async for chunk in stream:
-                    data += chunk
-                    if len(data) > MAX_IMAGE:
-                        raise ValueError("too large")
+            # SDK の説明書にある、ファイルを読む口。どこからの相対かは書かれていないので、
+            # なければ workspace/ を除いても試す
+            for p in (path, path.removeprefix("workspace/")):
+                status, data = await self._read(session, "/fs/raw/" + quote(p))
+                if status != 404:
+                    break
+            if status != 200:
+                raise ValueError(f"HTTP {status}")
             mime = image_type(data)
             if not mime:
                 raise ValueError("not an image")

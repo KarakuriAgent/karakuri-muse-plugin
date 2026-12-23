@@ -193,19 +193,18 @@ SDK の状態は `~/.karakuri/plugin-data/muse/gadget/` に、本人だけが読
 | 届く形 | 出し方 |
 |---|---|
 | 発言の `payload.widgets[]`、または `delta.presentation`。`kind` が `option` | `say` のボタン。押すと本体が持ち主の発言として送るので、「持ち主の発言だと確かめる」もそのまま通る |
-| 同じく `image` | `/media/raw/<path>` から橋が読み、`data:` の URL で出す。`workspace/` の下だけを読み、型は中身の先頭で見分ける。1.45 MB まで |
+| 同じく `image` | SDK の説明書にある `GET /fs/raw/<path>` で橋が読み（`/media/raw/` は機器には 403）、`data:` の URL で出す。`workspace/` の下だけを読み、型は中身の先頭で見分ける。1.45 MB まで |
 | 同じく `external_link` | リンクの文字 |
 | `approvals.snapshot`（受信だけ。つなぐたびに、最近の分も含めて届く） | `pending_approvals` を 1 件ずつカードにする。`recent_approvals` に移ったら結果に書き換え、どちらにもなければ「もう待っていません」にする |
-| `peer.activity_added` の `confirm_needed` | 中身は ID だけなので、Muse アプリで見るよう伝える |
-| `display_tag` だけが付いた発言、`model_lock.updated`、`service.notice`、`peer.contact_updated`、`task.status` の `pending_init` | 会話には出さず、数えるだけ |
+| `display_tag` だけが付いた発言、`model_lock.updated`、`service.notice`、`peer.contact_updated`、`peer.grant_updated`、`peer.activity_added`（`confirm_needed` と `connected`）、`sessions.updated`、`chat.seen`、`node.connected`・`node.disconnected`、`task.status` の `pending_init`・`user_confirmed`・`background_pending_user_confirmation`、`agent.status` の `needs_approval` | 会話には出さず、数えるだけ |
 | それ以外 | **届いたデータを JSON のまま出す。** 黙って落とすと、うまくいっていないことに気づけないため |
 
 - 発言に文字もあれば、カードはその発言に付ける
 - 選択肢は、後から持ち主が何か言ったら終わりにする。履歴の持ち主の発言で見分けるので、Muse アプリで答えたときも分かる
 - **確認に karakuri から答えることはできない。** SDK に口がなく、機器に許されているかも分からない。推測で要求を送ることはしない
 - 確認の知らせは、どのチャットの受信にも同じものが来る。`scope.session_scope_id` のチャットの Bot に 1 度だけ出し、どのチャットか分からなければメインチャットに出す
-- 新しい確認が起きたときに届く型は未確認。`approval` で始まり、中に `approval_id` と `display` があれば同じカードにし、なければ JSON のまま出す
-- 前の版が JSON のまま出した発言は、更新後の最初の接続で 1 度だけ見直す。対応しているものはカードに置き換え、出さなくてよいものだけの発言は消す
+- 新しい確認が起きたときも `approvals.snapshot` が届く。ほかの型でも、`approval` で始まり、中に `approval_id` と `display` があれば同じカードにし、なければ JSON のまま出す
+- 前の版が JSON のまま出した発言は、更新後の最初の接続で 1 度だけ見直す（`src/spoken.ts` の `UPGRADE` を上げると、もう一度見直す）。取り寄せに失敗した画像は、履歴に残っていればやり直す。対応しているものはカードに置き換え、出さなくてよいものだけの発言は消す
 - 続けて来た知らないものは 1 件にまとめる（karakuri に出せるのは 1 時間に 60 件まで）。1 つが 3 万字を超えたら切る
 - 出したところまでの番号は、発言とは別に `raw:<チャット>` に覚える
 - **受信にだけ流れて、履歴に残らないものも出す。** 知らない出来事、知らない状態、SDK が落とす `event` 以外の行が対象。履歴にも同じ ID があれば、履歴のほうだけを出す

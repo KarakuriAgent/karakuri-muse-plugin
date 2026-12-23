@@ -169,8 +169,8 @@ it("選択肢・画像・リンクを、発言に添えて出す。知ってい�
 it("知らない形の部品と、危ないリンクは、届いたまま出す", async () => {
   const r = rig();
   await r.kv.set("seen:main", 0);
-  await r.s.receive({ chat: null, items: [], last: 2, live: [odd(0, { payload: { kind: "confirm_needed" } }, "peer.activity_added")], odd: [widget(1, "map", {}), widget(2, "external_link", { url: "javascript:x" })] });
-  expect(r.texts()).toEqual([expect.stringContaining("確認が要る"), expect.stringMatching(/^対応していない型[^]*"map"[^]*javascript:x/)]);
+  await r.s.receive({ chat: null, items: [], last: 2, live: [odd(0, { payload: { kind: "confirm_needed" } }, "peer.activity_added"), odd(0, {}, "node.connected")], odd: [widget(1, "map", {}), widget(2, "external_link", { url: "javascript:x" })] });
+  expect(r.texts()).toEqual([expect.stringMatching(/^対応していない型[^]*"map"[^]*javascript:x/)]);
 });
 
 it("選択肢の後に持ち主が何か言ったら、ボタンを外す", async () => {
@@ -233,5 +233,28 @@ it("前の版が生のまま出した発言を、カードに置き換えるか�
     { botId: "muse", messageId: "mixed", text: `[集まり](<https://luma.com/x>)\n\n${raw(odd(5))}`, card: null },
     { botId: "muse", messageId: "pic", text: "画像：漫画", card: { blocks: [{ type: "image", url: "data:image/png;base64,workspace/a.webp", alt: "漫画" }] } },
   ]);
+  expect(r.posted).toEqual([]);
+});
+
+it("0.4.0 で残ったものを見直す。途中で切れた確認はカードにして答えを書き、画像は履歴からやり直す", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 9);
+  await r.kv.set("seen:side", 9);
+  await r.kv.set("upgraded:main", true);
+  await r.kv.set("raw:main", 9);
+  const ask = { approval_id: "a", status: "pending", scope: { session_scope_id: "unknown" }, display: { card_title: "つなぐ？ }]\"", action_description: "知っている人だけ" } };
+  const cut = JSON.stringify({ payload: { pending_approvals: [ask], recent_approvals: [{ x: 1 }] } }, null, 2).slice(0, -20);
+  const note = "ほかの Muse とのやりとりで、確認が要ることがあります。Muse アプリで見てください";
+  const raw = `対応していない型：\`approvals.snapshot\`\n\n\`\`\`json\n${cut}\n…（長いため、ここまで）\n\`\`\``;
+  r.old.push({ id: "note", text: note, at: "" }, { id: "ask", text: `${note}\n\n${raw}`, at: "" }, { id: "pic", text: "画像：漫画", at: "" });
+  // 答えの入った一覧が、先に別のチャットへ届いていても分かる
+  await r.s.receive({ chat: "side", items: [], last: 9, live: [odd(0, { payload: { pending_approvals: [], recent_approvals: [{ ...ask, status: "approved" }] } }, "approvals.snapshot")] });
+  r.updated.length = r.removed.length = 0;
+  await r.s.receive({ chat: null, items: [], last: 9, odd: [image(5)] });
+  expect(r.removed).toEqual(["note"]);
+  expect(r.updated.map((u) => [u.messageId, u.text])).toEqual([["pic", undefined], ["ask", expect.stringContaining("確認を求めています：つなぐ？")], ["ask", expect.stringContaining("（許可しました）")]]);
+  expect(r.updated[0]!.card!.blocks[0]!.type).toBe("image");
+  await r.s.receive({ chat: null, items: [], last: 9, odd: [image(5)] });
+  expect(r.updated).toHaveLength(3);
   expect(r.posted).toEqual([]);
 });

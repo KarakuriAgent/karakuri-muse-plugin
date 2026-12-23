@@ -213,7 +213,7 @@ async def images() -> None:
     await asyncio.gather(*b.reading)
     urls = {m["id"]: m.get("url") for m in out}
     assert urls == {0: "data:image/jpeg;base64,/9j/", 1: None, 2: None, 3: None, 4: None, 5: None}, out
-    assert asked == [("GET", "/media/raw/workspace/a%20b.jpg"), ("GET", "/media/raw/workspace/none"), ("GET", "/media/raw/workspace/html")], asked
+    assert sorted(p for _, p in asked) == ["/fs/raw/none", "/fs/raw/workspace/a%20b.jpg", "/fs/raw/workspace/html", "/fs/raw/workspace/none"], asked
 
 
 asyncio.run(images())

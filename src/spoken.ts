@@ -1,7 +1,7 @@
 // Muse から届いたものを、そのチャットで話している Bot の発言として karakuri の会話に出す
 import { createHash } from "node:crypto";
 import type { Logger, PluginBotsFacade, PluginKv, PluginPostResult } from "@karakuri/plugin-sdk";
-import { type Approval, approvalsIn, approvalTitle, approvalView, closedChoices, type FetchImage, merge, settledView, show, type View } from "./cards.js";
+import { type Approval, approvalsIn, approvalTitle, approvalView, closedChoices, cutApprovals, type FetchImage, merge, settledView, show, type View } from "./cards.js";
 import { keepOdd, type OddItem } from "./odd.js";
 
 export interface SpokenItem {
@@ -38,6 +38,10 @@ const seenKey = (chat: string | null) => `seen:${chat ?? "main"}`;
 const rawSeenKey = (chat: string | null) => `raw:${chat ?? "main"}`;
 const choicesKey = (chat: string | null) => `choices:${chat ?? "main"}`;
 const upgradedKey = (chat: string | null) => `upgraded:${chat ?? "main"}`;
+/** 見直しの版。対応する型を増やして、もう一度見直したいときに上げる */
+const UPGRADE = 2;
+/** 0.4.0 が出していた文。今は確認のカードで足りる */
+const OLD_NOTE = "ほかの Muse とのやりとりで、確認が要ることがあります。Muse アプリで見てください";
 const APPROVALS = "approvals";
 
 /** まだ答えていない選択肢 */
@@ -92,6 +96,8 @@ export class Spoken {
   private live: { chat: string | null; text: string }[] = [];
   private liveAt = -Infinity;
   private stopped = false;
+  /** 最後に届いた、確認の一覧。見直しで出し直したカードの答えを知るのに使う */
+  private snapshot: { full: boolean; items: Approval[] } | undefined;
   private problems = new Map<string | null, string>();
 
   constructor(private readonly d: SpokenDeps) {}
@@ -126,6 +132,7 @@ export class Spoken {
       const found = approvalsIn(o.type, o.data);
       if (found) {
         approvals.push(found);
+        if (found.full) this.snapshot = found;
         continue;
       }
       const view = await show(o.type, o.data, this.d.image);
@@ -138,7 +145,7 @@ export class Spoken {
       await this.d.kv.set(key, Math.max(seen ?? 0, b.last));
       await this.d.kv.set(rawKey, Math.max(rawSeen, b.last));
     } else {
-      await this.upgrade(b.chat, botId, b.users ?? []);
+      if ((await this.upgrade(b, botId)) && this.snapshot && !approvals.length) approvals.push(this.snapshot);
       for (const p of [...cards, ...(await this.toPosts(b.items.filter((x) => x.seq > seen), odd, b.chat))]) {
         if (this.stopped) return;
         const messageId = await this.post(botId, p);
@@ -240,9 +247,9 @@ export class Spoken {
 
   // ── 前の版で出したもの ──────────────────────────────
 
-  /** 前の版が生のまま出した発言のうち、今は対応しているものを置き換える。会話ごとに 1 度だけ */
-  private async upgrade(chat: string | null, botId: string, users: { seq: number; text: string }[]): Promise<void> {
-    if (await this.d.kv.get(upgradedKey(chat))) return;
+  /** 前の版が出した発言のうち、今は対応しているものを置き換える。会話と見直しの版ごとに 1 度だけ */
+  private async upgrade({ chat, users = [], odd = [] }: SpokenBatch, botId: string): Promise<boolean> {
+    if ((await this.d.kv.get(upgradedKey(chat))) === UPGRADE) return false;
     const posted: { id: string; text: string }[] = [];
     let before: string | undefined;
     for (let page = 0; page < 50; page++) {
@@ -251,17 +258,34 @@ export class Spoken {
       if (!r.next) break;
       before = r.next;
     }
-    for (const m of posted.filter((x) => x.text.startsWith(RAW_HEAD))) {
-      const parts = [...m.text.matchAll(RAW_PART)];
-      if (parts.map((p) => p[0]).join("\n\n") !== m.text) continue; // 読み切れないものは触らない
+    // 取り寄せられなかった画像。場所は会話に残していないので、履歴にあるものだけやり直す
+    for (const o of odd) {
+      const v = await show(o.type, o.data, this.d.image);
+      if (typeof v !== "object" || !v.card?.blocks.some((b) => b.type === "image")) continue;
+      const m = posted.find((x) => x.text === v.text);
+      if (m) await this.d.bots.update({ botId, messageId: m.id, card: v.card });
+    }
+    for (const m of posted) {
+      const body = m.text.startsWith(OLD_NOTE) ? m.text.slice(OLD_NOTE.length).trimStart() : m.text;
+      if (body === m.text && !body.startsWith(RAW_HEAD)) continue;
+      const parts = [...body.matchAll(RAW_PART)];
+      if (parts.map((p) => p[0]).join("\n\n") !== body) continue; // 読み切れないものは触らない
       const views: View[] = [];
       for (const [whole, type, json] of parts as unknown as [string, string, string][]) {
         let data: unknown;
         try {
           data = JSON.parse(json);
         } catch {
-          // 長くて切れたもの。待っている確認がなかったと分かれば、出さなくてよい
-          if (!(type === "approvals.snapshot" && json.includes('"pending_approvals": []'))) views.push({ text: whole });
+          // 長くて切れたもの。待っていた確認は読めればカードにし、なかったと分かれば出さない
+          const waiting = type === "approvals.snapshot" ? cutApprovals(json) : [];
+          if (!waiting.length && !(type === "approvals.snapshot" && json.includes('"pending_approvals": []'))) views.push({ text: whole });
+          for (const a of waiting) {
+            // どのチャットにも同じものが届いていたので、出す会話のものだけを残す
+            const open = (await this.d.kv.get<OpenApprovals>(APPROVALS)) ?? {};
+            if (open[a.id] || (this.d.botId(a.scope) ?? this.d.botId(null)) !== botId) continue;
+            views.push(await approvalView(a, this.d.image));
+            await this.d.kv.set(APPROVALS, { ...open, [a.id]: { botId, messageId: m.id, title: approvalTitle(a) } });
+          }
           continue;
         }
         if (approvalsIn(type, data)?.full) continue; // 今の分は、つないだときにまた届く
@@ -290,7 +314,8 @@ export class Spoken {
       const { text, card } = merge(views);
       if (text !== m.text) await this.d.bots.update({ botId, messageId: m.id, text, card: card ?? null });
     }
-    await this.d.kv.set(upgradedKey(chat), true);
+    await this.d.kv.set(upgradedKey(chat), UPGRADE);
+    return true;
   }
 
   // ── 知らないもの ──────────────────────────────
