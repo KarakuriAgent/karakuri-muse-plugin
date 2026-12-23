@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ServerEvent } from "@karakuri/plugin-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { MuseChat } from "../src/chats.js";
 import { parseConfig } from "../src/config.js";
 import { MuseConnection, MuseError, type MuseStatus } from "../src/connection.js";
 import { OwnerGate, type WireMessage } from "../src/gate.js";
@@ -40,7 +41,7 @@ describe("持ち主の発言だけを通す", () => {
   it("イベントと一致した本文だけを、1 回だけ返す", async () => {
     const g = gate();
     g.onEvent(started("こんにちは"));
-    expect(await g.claim("s1", [{ role: "system", content: "指示" }, wire("こんにちは")])).toEqual({ text: "こんにちは", first: true });
+    expect(await g.claim("s1", [{ role: "system", content: "指示" }, wire("こんにちは")])).toEqual({ text: "こんにちは", agentId: "muse" });
     expect(await g.claim("s1", [wire("こんにちは")])).toBeUndefined();
   });
 
@@ -97,7 +98,7 @@ describe("持ち主の発言だけを通す", () => {
     g.onEvent(started("止めた発言", { run: "r0" }));
     g.onEvent(started("最初", { run: "r1" }));
     g.onEvent(injected("追加", "r1"));
-    expect(await g.claim("s1", [wire("止めた発言"), wire("最初"), wire("追加")])).toEqual({ text: "最初\n\n追加", first: false });
+    expect(await g.claim("s1", [wire("止めた発言"), wire("最初"), wire("追加")])).toEqual({ text: "最初\n\n追加", agentId: "muse" });
   });
 
   it("最初からにしたら、残った発言は捨てる", async () => {
@@ -210,64 +211,57 @@ describe("休んでいるときのコマンド", () => {
   });
 });
 
-async function serve(env: Record<string, string> = {}, main = false) {
+async function serve(env: Record<string, string> = {}) {
   const g = gate();
   const c = connect(env);
-  const map = new Map<string, string>();
-  const server = createMuseServer({ mainChat: () => main, key: KEY, gate: g, muse: c, logger: silent, heartbeatMs: 20, chats: { get: async (k) => map.get(k), set: async (k, v) => void map.set(k, v) } });
+  const table: MuseChat[] = [{ id: "muse", name: "メイン", chat: null }, { id: "muse-a", name: "仕事", chat: "side-a" }];
+  const used: string[][] = [];
+  const server = createMuseServer({
+    key: KEY, gate: g, muse: c, logger: silent, heartbeatMs: 20,
+    chats: { list: () => table, find: (id) => table.find((x) => x.id === id), used: async (id, bot) => void used.push([id, bot]) },
+  });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   cleanup.push(() => (server.closeAllConnections(), server.close()));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
-  const post = (messages: WireMessage[], o: { key?: string; session?: string | null; signal?: AbortSignal } = {}) =>
+  const post = (messages: WireMessage[], o: { key?: string; session?: string | null; model?: string; signal?: AbortSignal } = {}) =>
     fetch(`${url}/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${o.key ?? KEY}`, ...(o.session === null ? {} : { "x-session-affinity": o.session ?? "s1" }) },
-      body: JSON.stringify({ model: "muse", stream: true, messages }),
+      body: JSON.stringify({ model: o.model ?? "muse", stream: true, messages }),
       ...(o.signal ? { signal: o.signal } : {}),
     });
-  return { g, c, map, url, post };
+  return { g, c, used, url, post };
 }
 
-it("メインチャットで話すときは、サイドチャットを作らない", async () => {
-  const { g, c, map, post } = await serve({}, true);
-  await until(() => c.status().state === "connected");
-  const spy = vi.spyOn(c, "chat");
-  g.onEvent(started("やあ"));
-  expect(await (await post([wire("やあ")])).text()).toContain("[DONE]");
-  expect(spy.mock.calls[0]![0].chat).toBeNull();
-  expect(map.size).toBe(0);
-});
-
-it("Muse が呼んだコマンドに、処理が終わってから答える", async () => {
-  const c = new MuseConnection({
-    command: process.execPath,
-    args: [new URL("./fake-bridge.mjs", import.meta.url).pathname],
-    env: {},
-    logger: silent,
-    onCommand: async (name, params) => (await new Promise((r) => setTimeout(r, 10)), { ok: true, payload: { name, ...params } }),
-  });
-  cleanup.push(() => c.stop());
-  c.start();
-  const r = await c.chat({ chat: "s", text: "command", holdSeconds: 0 });
-  expect(JSON.parse(r.text)).toEqual({ call: "c1", ok: true, payload: { name: "karakuri.deliver", contact: "x" } });
-});
-
 describe("モデルとしてのサーバー", () => {
-  it("返事を順に流し、会話ごとに同じサイドチャットを使う", async () => {
-    const { g, c, map, post } = await serve();
+  it("返事を順に流し、モデルごとに決まったチャットへ送る", async () => {
+    const { g, c, used, post } = await serve();
     await until(() => c.status().state === "connected");
+    const spy = vi.spyOn(c, "chat");
     g.onEvent(started("1 通目"));
     const body = await (await post([wire("1 通目")])).text();
     expect(body).toContain('"content":"はい、"');
     expect(body).toContain('"finish_reason":"stop"');
     expect(body.trim().endsWith("data: [DONE]")).toBe(true);
-    const chat = map.get("s1");
     g.onEvent(started("2 通目"));
-    await (await post([wire("1 通目"), { role: "assistant", content: "はい" }, wire("2 通目")])).text();
-    expect(map.get("s1")).toBe(chat);
-    g.onEvent(started("最初から"));
-    await (await post([wire("最初から")])).text();
-    expect(map.get("s1")).not.toBe(chat);
+    await (await post([wire("2 通目")], { model: "muse-a" })).text();
+    expect(spy.mock.calls.map(([r]) => r.chat)).toEqual([null, "side-a"]);
+    expect(used).toEqual([["muse", "muse"], ["muse-a", "muse"]]);
+  });
+
+  it("知らないモデルは断り、メインチャットに送らない", async () => {
+    const { g, c, post } = await serve();
+    await until(() => c.status().state === "connected");
+    const spy = vi.spyOn(c, "chat");
+    g.onEvent(started("やあ"));
+    expect((await post([wire("やあ")], { model: "muse-gone" })).status).toBe(400);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("モデルの一覧に、足した会話も出す", async () => {
+    const { url } = await serve();
+    const r = (await (await fetch(`${url}/models`, { headers: { authorization: `Bearer ${KEY}` } })).json()) as { data: { id: string }[] };
+    expect(r.data.map((m) => m.id)).toEqual(["muse", "muse-a"]);
   });
 
   it("鍵・会話の ID・持ち主の発言のどれかがなければ、送り直させずに断る", async () => {
@@ -314,7 +308,7 @@ describe("モデルとしてのサーバー", () => {
 });
 
 it("設定の値を確かめる", () => {
-  expect(parseConfig({ port: 18917, uv: "", sleepCommand: " x " })).toMatchObject({ port: 18917, uv: "", sleepCommand: "x", network: false, fromSchedule: false });
+  expect(parseConfig({ port: 18917, uv: "", sleepCommand: " x " })).toEqual({ port: 18917, uv: "", sleepCommand: "x" });
   expect(parseConfig({ port: 80 })).toContain("ポート");
   expect(parseConfig({ port: 18917, uv: "/no/uv" })).toContain("uv");
 });

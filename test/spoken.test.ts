@@ -15,8 +15,9 @@ function rig() {
   const posted: PluginPostInput[] = [];
   let answer: PluginPostResult = { accepted: true, messageId: "m" };
   let retries = 0;
-  const s = new Spoken({ kv, logger: silent, botId: () => "muse", retry: () => retries++, onChange() {}, retryMs: 1, post: async (i) => (answer.accepted && posted.push(i), answer) });
-  return { s, posted, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries };
+  const bots = new Map<string | null, string>([[null, "muse"], ["side", "work"]]);
+  const s = new Spoken({ kv, logger: silent, botId: (chat) => bots.get(chat), retry: () => retries++, onChange() {}, retryMs: 1, post: async (i) => (answer.accepted && posted.push(i), answer) });
+  return { s, bots, posted, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries };
 }
 const item = (seq: number) => ({ seq, id: `id${seq}`, text: `発言${seq}` });
 
@@ -37,37 +38,21 @@ it("出せなかったものは見たことにせず、また試す", async () =
   await r.s.receive({ chat: null, items: [], last: 1 });
   r.answer({ accepted: false, reason: "not_allowed" });
   await r.s.receive({ chat: null, items: [item(2)], last: 2 });
-  expect(r.s.problem).toContain("プラグイン");
+  expect(r.s.problem()).toContain("プラグイン");
   await new Promise((f) => setTimeout(f, 10));
   expect(r.retries()).toBe(1);
   r.answer({ accepted: true, messageId: "m" });
   await r.s.receive({ chat: null, items: [item(2)], last: 2 });
   expect(r.texts()).toEqual(["発言2"]);
-  expect(r.s.problem).toBeUndefined();
+  expect(r.s.problem()).toBeUndefined();
 });
 
-it("ネットワークで届いた文と返した文を出し、呼び直しでは増やさない", async () => {
+it("それぞれのチャットの Bot に出す。まだだれも話していなければ、後からも出さない", async () => {
   const r = rig();
-  expect(await r.s.deliver({ text: "x" })).toMatchObject({ ok: false });
-  expect(await r.s.deliver({ contact: "田中" })).toMatchObject({ ok: false });
-  expect(await r.s.deliver({ contact: "田中", text: "金曜\n空いてる？" })).toMatchObject({ ok: true });
-  await r.s.deliver({ contact: "田中", text: "金曜\n空いてる？" });
-  await r.s.deliver({ contact: "田中", reply: "確認します" });
-  expect(r.posted[0]!.dedupeKey).toBe(r.posted[1]!.dedupeKey);
-  expect(r.texts()[0]).toBe("Muse ネットワークで「田中」から届きました。\n\n> 金曜\n> 空いてる？");
-  expect(r.texts()[2]).toBe("Muse が「田中」に返しました。\n\n> 確認します");
-  expect(await r.s.quote()).toContain("空いてる？");
-  r.answer({ accepted: false, reason: "not_allowed" });
-  expect(await r.s.deliver({ contact: "田中", text: "y" })).toMatchObject({ ok: false, error: expect.stringContaining("main chat") });
-});
-
-it("メインチャットの発言だけを、次の返事に 1 度添える", async () => {
-  const r = rig();
+  r.bots.delete("side");
   for (const chat of [null, "side"]) await r.s.receive({ chat, items: [], last: 0 });
-  await r.s.receive({ chat: "side", items: [item(1)], last: 1 });
-  expect(await r.s.quote()).toBe("");
-  await r.s.receive({ chat: null, items: [item(2)], last: 2 });
-  expect(await r.s.quote()).toContain("> 発言2");
-  await r.s.quoted();
-  expect(await r.s.quote()).toBe("");
+  for (const chat of [null, "side"]) await r.s.receive({ chat, items: [item(1)], last: 1 });
+  r.bots.set("side", "work");
+  await r.s.receive({ chat: "side", items: [item(1), item(2)], last: 2 });
+  expect(r.posted.map((p) => [p.botId, p.text])).toEqual([["muse", "発言1"], ["work", "発言2"]]);
 });

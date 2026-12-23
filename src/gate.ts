@@ -14,6 +14,7 @@ export interface WireMessage {
 }
 
 interface Utterance {
+  agentId: string;
   sessionId: string;
   runId: string;
   text: string;
@@ -22,8 +23,8 @@ interface Utterance {
 
 export interface Claim {
   text: string;
-  /** 前のやりとりがない、会話の最初の発言か */
-  first: boolean;
+  /** 話している Bot */
+  agentId: string;
 }
 
 /** karakuri がユーザーの発言をモデルに渡す形（core の message-format.ts）。前に記録、後ろに画像の ID が付くことがある */
@@ -51,7 +52,7 @@ export class OwnerGate {
     private readonly waitMs = WAIT_MS,
   ) {}
 
-  onEvent({ event }: ServerEvent): void {
+  onEvent({ event, agentId }: ServerEvent): void {
     if (event.type === "chat.reset") {
       this.waiting = this.waiting.filter((u) => u.sessionId !== event.sessionId);
       return;
@@ -61,7 +62,7 @@ export class OwnerGate {
     const text = m.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
     if (!text.trim()) return;
     const runId = (event as { runId: string }).runId;
-    this.waiting = [...this.waiting.filter((u) => this.now() - u.at < KEEP_MS), { sessionId: m.sessionId, runId, text, at: this.now() }].slice(-KEEP_MAX);
+    this.waiting = [...this.waiting.filter((u) => this.now() - u.at < KEEP_MS), { agentId: agentId ?? "", sessionId: m.sessionId, runId, text, at: this.now() }].slice(-KEEP_MAX);
     for (const f of [...this.listeners]) f();
   }
 
@@ -89,8 +90,7 @@ export class OwnerGate {
     }
     if (!hits.length) return undefined;
     this.waiting = this.waiting.filter((w) => !hits.includes(w));
-    const talk = messages.filter((m) => m.role !== "system" && m.role !== "developer");
-    return { text: hits.map((h) => h.text).join("\n\n"), first: talk.length === hits.length };
+    return { text: hits.map((h) => h.text).join("\n\n"), agentId: hits[0]!.agentId };
   }
 
   private changed(ms: number, signal?: AbortSignal): Promise<void> {

@@ -4,18 +4,15 @@ import { mkdirSync } from "node:fs";
 import type { Server } from "node:http";
 import { fileURLToPath } from "node:url";
 import type { Logger, PluginBotsFacade, PluginBotSummary, PluginKv, PluginSecrets, ServerEvent } from "@karakuri/plugin-sdk";
+import { Chats, type MuseChat } from "./chats.js";
 import { type Config, DEFAULTS, findUv } from "./config.js";
-import { MuseConnection, MuseError, type MuseStatus } from "./connection.js";
+import { MuseConnection, type MuseStatus } from "./connection.js";
 import { OwnerGate } from "./gate.js";
-import { type Relay, RelayDesk } from "./network.js";
 import { createMuseServer } from "./server.js";
 import { Spoken } from "./spoken.js";
 import { runCommand, SleepCommand } from "./sleep-command.js";
 
 const script = (name: string) => fileURLToPath(new URL(`../py/${name}`, import.meta.url));
-/** 見張るサイドチャットの数。使わなくなった会話の分まで見張らない */
-const WATCH_SIDE = 3;
-const chatKey = (sessionId: string) => `chat:${sessionId}`;
 
 export interface AppDeps {
   kv: PluginKv;
@@ -33,13 +30,13 @@ export class MuseApp {
   private connection: MuseConnection | undefined;
   private server: Server | undefined;
   private serverError: string | undefined;
-  private desk: RelayDesk | undefined;
   private spoken: Spoken | undefined;
   private bots: PluginBotsFacade | undefined;
-  /** 会話がどの Bot のものか */
-  private owners = new Map<string, string>();
+  private readonly chats: Chats;
 
-  constructor(private readonly d: AppDeps) {}
+  constructor(private readonly d: AppDeps) {
+    this.chats = new Chats(d.kv);
+  }
 
   async start(bots: PluginBotsFacade): Promise<void> {
     this.bots = bots;
@@ -47,49 +44,39 @@ export class MuseApp {
     this.key = (await this.d.secrets.get("api-key")) ?? "";
     if (!this.key) await this.d.secrets.set("api-key", (this.key = randomBytes(24).toString("base64url")));
     mkdirSync(this.d.stateDir, { recursive: true, mode: 0o700 });
-    const desk = new RelayDesk({
-      kv: this.d.kv,
-      muse: {
-        status: () => this.connection?.status() ?? { state: "stopped" },
-        chat: (r) => (this.connection ? this.connection.chat(r) : Promise.reject(new MuseError("no", "Muse との接続が動いていません"))),
-      },
-      logger: this.d.logger,
-      onChange: () => this.d.onChange(),
-    });
-    await desk.load();
-    this.desk = desk;
+    await this.chats.load();
     this.spoken = new Spoken({
       kv: this.d.kv,
       logger: this.d.logger,
-      mainChat: () => this.config.mainChat,
-      botId: () => this.config.postTo,
+      botId: (chat) => this.chats.byChat(chat)?.botId,
       post: (i) => bots.post(i),
-      retry: () => void this.watch(),
+      retry: () => this.watch(),
       onChange: () => this.d.onChange(),
     });
     this.open();
-  }
-
-  relayDesk(): RelayDesk | undefined {
-    return this.desk;
-  }
-
-  settings(): Config {
-    return this.config;
-  }
-
-  relays(): Relay[] {
-    return this.desk?.list() ?? [];
   }
 
   async botList(): Promise<PluginBotSummary[]> {
     return (await this.bots?.list().catch(() => undefined)) ?? [];
   }
 
-  /** Muse が自分から言うのを見張る。出す先の Bot がなければ見張らない */
-  private async watch(): Promise<void> {
-    const side = this.config.postTo ? (await this.d.kv.list("chat:")).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, WATCH_SIDE) : [];
-    this.connection?.watch(this.config.postTo ? [null, ...side.map((e) => e.value as string)] : []);
+  /** Muse が自分から言うのを見張る。もう一度呼ぶと見直す */
+  private watch(): void {
+    this.connection?.watch(this.chats.list().map((c) => c.chat));
+  }
+
+  async addChat(name: string): Promise<MuseChat> {
+    const c = await this.chats.add(name);
+    this.watch();
+    return c;
+  }
+
+  async removeChat(id: string): Promise<void> {
+    const c = this.chats.find(id);
+    if (!c?.chat) return; // メインチャットは消せない
+    await this.chats.remove(id);
+    this.watch();
+    await this.spoken?.forget(c.chat);
   }
 
   stop(): void {
@@ -109,21 +96,17 @@ export class MuseApp {
     const old = this.config;
     await this.d.kv.set("config", config);
     this.config = config;
-    if (old.mainChat !== config.mainChat) await this.spoken?.quoted();
-    if (old.postTo !== config.postTo) await this.spoken?.forget();
     // コマンドを変えただけなら、つなぎ直さない（待っている発言を落とさないため）
-    if (old.port === config.port && old.uv === config.uv && old.network === config.network && !old.postTo === !config.postTo) return this.watch();
+    if (old.port === config.port && old.uv === config.uv) return;
     this.close();
     this.open();
   }
 
-  async onEvent(e: ServerEvent): Promise<void> {
+  onEvent(e: ServerEvent): void {
     this.gate.onEvent(e);
-    if (e.event.type === "run.started" && e.agentId) this.owners.set(e.event.sessionId, e.agentId);
-    if (e.event.type === "chat.reset") await this.d.kv.delete(chatKey(e.event.sessionId));
   }
 
-  view(): { config: Config; key: string; status: MuseStatus; waiting: number; serverError?: string; postProblem?: string; pairCommand: string } {
+  view(): { config: Config; key: string; status: MuseStatus; waiting: number; serverError?: string; postProblem?: string; chats: readonly MuseChat[]; pairCommand: string } {
     const q = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
     return {
       config: this.config,
@@ -131,7 +114,8 @@ export class MuseApp {
       status: this.connection?.status() ?? { state: "stopped" },
       waiting: this.connection?.waiting() ?? 0,
       ...(this.serverError ? { serverError: this.serverError } : {}),
-      ...(this.spoken?.problem ? { postProblem: this.spoken.problem } : {}),
+      ...(this.spoken?.problem() ? { postProblem: this.spoken.problem()! } : {}),
+      chats: this.chats.list(),
       pairCommand: `${q(findUv(this.config.uv))} run --script ${q(script("pair.py"))} pair --dir ${q(this.d.stateDir)}`,
     };
   }
@@ -144,18 +128,11 @@ export class MuseApp {
       runCommand(this.config.sleepCommand, logger);
     });
     const pass = ["HOME", "USER", "PATH", "LANG", "TMPDIR"].flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : []));
-    const commands = [...(this.config.network ? ["karakuri.report"] : []), ...(this.config.postTo ? ["karakuri.deliver"] : [])];
     const connection = new MuseConnection({
       command: findUv(this.config.uv),
       args: ["run", "--quiet", "--script", script("bridge.py")],
-      env: { ...Object.fromEntries(pass), MUSEGADGET_STATE_DIR: this.d.stateDir, MUSE_COMMANDS: commands.join(",") },
+      env: { ...Object.fromEntries(pass), MUSEGADGET_STATE_DIR: this.d.stateDir },
       logger,
-      onCommand: (name, params) =>
-        name === "karakuri.report" && this.config.network && this.desk
-          ? this.desk.report(params)
-          : name === "karakuri.deliver" && this.config.postTo && this.spoken
-            ? this.spoken.deliver(params)
-            : { ok: false, error: "unknown command" },
       onSpoken: (b) => void this.spoken?.receive(b),
       onChange: (s, waiting) => {
         sleep.update(s.state, waiting);
@@ -164,7 +141,7 @@ export class MuseApp {
     });
     this.connection = connection;
     connection.start();
-    void this.watch();
+    this.watch();
 
     this.serverError = undefined;
     const server = createMuseServer({
@@ -172,17 +149,12 @@ export class MuseApp {
       gate: this.gate,
       muse: connection,
       chats: {
-        get: (id) => this.d.kv.get<string>(chatKey(id)),
-        set: async (id, chat) => {
-          await this.d.kv.set(chatKey(id), chat);
-          await this.watch();
+        list: () => this.chats.list(),
+        find: (model) => this.chats.find(model),
+        used: async (id, botId) => {
+          await this.chats.used(id, botId);
+          this.watch(); // 新しいサイドチャットは、最初に話した後に見張れるようになる
         },
-      },
-      mainChat: () => this.config.mainChat,
-      quote: async (sessionId) => {
-        if (!this.spoken || !this.config.postTo || this.owners.get(sessionId) !== this.config.postTo) return undefined;
-        const text = await this.spoken.quote();
-        return text ? { text, used: () => void this.spoken?.quoted() } : undefined;
       },
       logger,
     });

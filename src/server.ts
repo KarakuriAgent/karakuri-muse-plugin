@@ -2,30 +2,25 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Logger } from "@karakuri/plugin-sdk";
+import type { MuseChat } from "./chats.js";
 import { MuseError, type MuseTransport } from "./connection.js";
 import type { OwnerGate, WireMessage } from "./gate.js";
 
 const MAX_BODY = 32 * 1024 * 1024;
-/** 橋が受け付ける長さ */
-const MAX_TEXT = 32_000;
-export const MODEL_ID = "muse";
 export const HOLD_SECONDS = 15 * 60;
 
-/** karakuri の会話と、Muse のサイドチャットの対応 */
-export interface ChatMap {
-  get(sessionId: string): Promise<string | undefined>;
-  set(sessionId: string, chat: string): Promise<void>;
+export interface ChatTable {
+  list(): readonly MuseChat[];
+  find(model: unknown): MuseChat | undefined;
+  /** その Bot が話した（Muse が受け付けた後に呼ぶ） */
+  used(id: string, botId: string): Promise<void>;
 }
 
 export interface ServerDeps {
   key: string;
   gate: OwnerGate;
   muse: MuseTransport;
-  chats: ChatMap;
-  /** true なら、会話を分けずにメインチャットで話す */
-  mainChat?(): boolean;
-  /** 発言の前に添える文。Muse が受け付けたら used を呼ぶ */
-  quote?(sessionId: string): Promise<{ text: string; used(): void } | undefined>;
+  chats: ChatTable;
   logger: Logger;
   /** 返事が途切れないように、コメント行を送る間隔 */
   heartbeatMs?: number;
@@ -52,7 +47,7 @@ export function createMuseServer(d: ServerDeps): Server {
   };
 
   const complete = async (req: IncomingMessage, res: ServerResponse) => {
-    let body: { messages?: WireMessage[]; stream?: boolean };
+    let body: { model?: unknown; messages?: WireMessage[]; stream?: boolean };
     try {
       body = JSON.parse(await readBody(req));
     } catch {
@@ -62,28 +57,26 @@ export function createMuseServer(d: ServerDeps): Server {
     if (typeof sessionId !== "string" || !sessionId) return refuse(res, 400, "会話の ID が届いていません。モデルの compat に {\"sendSessionAffinityHeaders\": true} を入れてください");
     if (!body.stream || !Array.isArray(body.messages)) return refuse(res, 400, "この使い方には対応していません");
 
+    const target = d.chats.find(body.model);
+    if (!target) return refuse(res, 400, "このモデルにつながる Muse の会話がありません。設定の「Muse」で確かめてください");
+
     const ac = new AbortController();
     res.on("close", () => ac.abort());
     const claim = await d.gate.claim(sessionId, body.messages, ac.signal);
     if (ac.signal.aborted) return;
     if (!claim) return refuse(res, 400, "Muse に送るのは、持ち主本人の新しい発言だけです（記憶の更新・要約・予定・ほかの Bot からの依頼は送りません）");
 
-    let chat: string | null | undefined = d.mainChat?.() ? null : claim.first ? undefined : await d.chats.get(sessionId);
-    if (chat === undefined) await d.chats.set(sessionId, (chat = randomUUID()));
-
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
     const id = `chatcmpl-${randomUUID()}`;
     const send = (delta: Record<string, unknown>, finish: string | null = null) =>
-      res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: MODEL_ID, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: target.id, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
     const beat = setInterval(() => res.write(": wait\n\n"), d.heartbeatMs ?? 15_000);
     res.write(": start\n\n");
     try {
-      const quote = await d.quote?.(sessionId);
-      const quoted = quote && quote.text.length + claim.text.length <= MAX_TEXT ? quote : undefined;
       const r = await d.muse.chat({
-        chat,
-        text: (quoted?.text ?? "") + claim.text,
-        onAck: () => quoted?.used(),
+        chat: target.chat,
+        text: claim.text,
+        onAck: () => void d.chats.used(target.id, claim.agentId).catch((e) => d.logger.warn("muse chat not saved", { error: String(e) })),
         holdSeconds: HOLD_SECONDS,
         signal: ac.signal,
         // 返事ではないので、思考の欄に出す
@@ -112,7 +105,7 @@ export function createMuseServer(d: ServerDeps): Server {
     const path = req.url?.split("?")[0];
     if (req.method === "GET" && path === "/v1/models") {
       res.writeHead(200, { "content-type": "application/json" });
-      return void res.end(JSON.stringify({ object: "list", data: [{ id: MODEL_ID, object: "model", owned_by: "muse" }] }));
+      return void res.end(JSON.stringify({ object: "list", data: d.chats.list().map((c) => ({ id: c.id, name: c.name, object: "model", owned_by: "muse" })) }));
     }
     if (req.method !== "POST" || path !== "/v1/chat/completions") return refuse(res, 404, "ありません");
     complete(req, res).catch((e) => {

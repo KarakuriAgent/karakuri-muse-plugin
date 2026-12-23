@@ -81,28 +81,6 @@ asyncio.run(watching())
 print("watch ok")
 
 
-async def commands() -> None:
-    """許したコマンドだけを見せ、親の答えを Muse に返す"""
-    import os
-
-    import bridge as B
-
-    os.environ["MUSE_COMMANDS"] = "karakuri.deliver"
-    out = []
-    b = B.Bridge.__new__(B.Bridge)
-    b.attach(out.append)
-    assert list(b.commands) == ["karakuri.deliver"]
-    assert not b.run_command("karakuri.report", {})["ok"] and not out
-    waiting = asyncio.create_task(asyncio.to_thread(b.run_command, "karakuri.deliver", {"contact": "x"}))
-    await asyncio.sleep(0.1)
-    b.handle({"call": out[0]["call"], "ok": True, "payload": {"shown": True}})
-    assert await waiting == {"ok": True, "payload": {"shown": True}} and not b.calls
-
-
-asyncio.run(commands())
-print("commands ok")
-
-
 async def main_chat() -> None:
     """メインチャットに送り、自分の発言への返事だけを受け取る"""
     import bridge as B

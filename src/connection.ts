@@ -34,8 +34,6 @@ export interface ChatRequest {
   holdSeconds: number;
   signal?: AbortSignal;
   onWaiting?(): void;
-  /** 送り始める */
-  onSending?(): void;
   /** Muse が受け付けた */
   onAck?(): void;
   onDelta?(text: string): void;
@@ -53,16 +51,12 @@ interface Job extends ChatRequest {
   reject(e: Error): void;
 }
 
-export type CommandResult = { ok: boolean; payload?: unknown; error?: string };
-
 export interface ConnectionOptions {
   command: string;
   args: string[];
   env: Record<string, string>;
   logger: Logger;
   onChange?(status: MuseStatus, waiting: number): void;
-  /** Muse が、この機器のコマンドを呼んだ */
-  onCommand?(name: string, params: Record<string, unknown>): CommandResult | Promise<CommandResult>;
   /** Muse が自分から言ったこと（見たことのあるものも混ざる） */
   onSpoken?(b: SpokenBatch): void;
   /** 落ちたときに起動し直すまで。既定は 5 秒から 5 分まで延ばす */
@@ -171,7 +165,7 @@ export class MuseConnection implements MuseTransport {
   }
 
   private receive(line: string): void {
-    let m: { id?: number; call?: string; name?: string; params?: Record<string, unknown>; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; last?: number };
+    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; last?: number };
     try {
       m = JSON.parse(line);
     } catch {
@@ -183,15 +177,6 @@ export class MuseConnection implements MuseTransport {
       return;
     }
     if (m.event === "spoken" && Array.isArray(m.items)) return this.o.onSpoken?.({ chat: m.chat ?? null, items: m.items, last: m.last ?? 0 });
-    if (m.event === "command" && m.call && m.name) {
-      const { call, name, params = {} } = m;
-      const from = this.child;
-      void Promise.resolve()
-        .then(() => this.o.onCommand?.(name, params) ?? { ok: false, error: "unknown command" })
-        .catch(() => ({ ok: false, error: "command failed" }))
-        .then((r) => this.child === from && this.write({ call, ...r }));
-      return;
-    }
     const job = m.id === undefined ? undefined : this.jobs.get(m.id);
     if (!job) return;
     if (m.event === "waiting") {
@@ -201,7 +186,6 @@ export class MuseConnection implements MuseTransport {
     } else if (m.event === "sending") {
       job.sent = "unknown";
       job.waiting = false;
-      job.onSending?.();
       this.changed();
     } else if (m.event === "ack") {
       job.sent = "yes";
