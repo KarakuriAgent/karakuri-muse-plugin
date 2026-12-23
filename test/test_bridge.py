@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "py"))
-from bridge import spoken  # noqa: E402
+from bridge import LinkSession, _dropped, spoken, stray, unseen  # noqa: E402
 
 NOW = 1_800_000_000_000
 
@@ -28,7 +28,8 @@ assert [i["seq"] for i in items] == [5, 7] and last == 9, items
 assert items[0] == {"seq": 5, "id": "assistant-msg-p1", "text": "おはよう"}, items[0]
 
 assert [(o["seq"], o["type"]) for o in odd] == [(6, "delta.presentation")], odd
-assert odd[0]["shape"]["payload"]["metadata"]["client_latitude"] == "num" and "1.5" not in str(odd)
+assert odd[0]["shape"]["payload"]["metadata"]["client_latitude"] == "num" and "1.5" not in str(odd[0]["shape"])
+assert '"client_latitude": 1.5' in odd[0]["raw"]  # 会話に出すほうは、届いたまま
 
 picture = {**row(12, "assistant", "p4", "p4", "p4", text=""), "payload": {**rows[4]["payload"], "metadata": {"message_kind": "message", "root_message_execution_id": "p4"},
            "attachments": [{"type": "image", "mime_type": "image/png", "url": "https://secret.example/x", "a@b.c": "秘密"}]}}
@@ -38,15 +39,51 @@ items, _, odd = spoken([picture, both, plain, row(15, "assistant", "p7", "p7", "
 assert [i["text"] for i in items] == ["", "写真です", "x"], items
 assert [(o["seq"], o["type"]) for o in odd] == [(12, "message+image/png"), (13, "message+image/png"), (15, "message:card")], odd
 assert odd[0]["shape"]["payload"]["attachments"] == [{"type": "image", "mime_type": "image/png", "url": "str", "?": "str"}]
-assert "secret" not in str(odd) and "写真" not in str(odd) and "秘密" not in str(odd)
+shapes = str([o["shape"] for o in odd])
+assert "secret" not in shapes and "写真" not in shapes and "秘密" not in shapes
+assert "https://secret.example/x" in odd[0]["raw"] and "秘密" in odd[0]["raw"]
+choice = row(16, "assistant", "p8", "p8", "p8")
+choice["payload"]["metadata"]["choices"] = [{"label": "はい"}, {"label": "いいえ"}]
+none = row(17, "assistant", "p9", "p9", "p9")
+none["payload"]["metadata"]["choices"] = []
+hidden = row(18, "assistant", "p10", "p10", "p10")
+hidden["payload"]["visibility"] = "private"
+items, _, odd = spoken([choice, none, hidden], NOW)
+assert [i["seq"] for i in items] == [16, 17], items
+assert [(o["seq"], o["type"]) for o in odd] == [(16, "message+choices"), (18, "message:not-public")] and "いいえ" in odd[0]["raw"], odd
 big = {**picture, "blob": {f"k{i}": {f"j{n}": {"x": 1} for n in range(40)} for i in range(40)}}
-assert len(str(spoken([big], NOW)[2])) < 4_000
+o = spoken([big], NOW)[2][0]
+assert len(str(o["shape"])) < 4_000 and len(o["raw"]) < 30_100 and o["raw"].endswith("ここまで）")
 
 draft = row(10, "assistant", "p2", "p2", "p2", ready=False)
 after = row(11, "assistant", "p3", "p3", "p3")
 assert spoken([*rows, draft, after], NOW)[1] == 9                       # 書き終わるまで、先へ進まない
 assert spoken([*rows, {**draft, "occurred_at_ms": NOW - 3_600_000}, after], NOW)[1] == 11   # いつまでも終わらないものは飛ばす
 assert spoken([], NOW) == ([], 0, [])
+
+
+def ev(name, mid=None, **payload):
+    return {"type": "event", "event": name, "payload": {"message_id": mid, **payload}}
+
+
+assert [stray(e) for e in [
+    ev("delta.text_append", text="x"), ev("message.user", content=[{"type": "image"}]), ev("agent.status", activity_code="thinking"),
+    ev("task.status", status="completed"), {"type": "ping"}, ev("message.assistant", content="x")]] == [None] * 6
+assert [stray(e) for e in [
+    ev("task.status", status="awaiting_approval"), ev("agent.status", activity_code="working", actions=[{"x": 1}]), ev("confirm.shown"),
+    {"type": "dialog"}, ev("message.assistant", choices=[{"label": "はい"}]), {"type": "event"}]] == [
+    "task.status:awaiting_approval", "agent.status+actions", "confirm.shown", "stream:dialog", "message.assistant+choices", "?"]
+# 履歴からも出るものは、二重に渡さない
+live = unseen([("a", ev("delta.presentation", "c1")), ("b", ev("delta.presentation", "zz")), ("c", ev("message.assistant", "p4")), ("d", {"type": "dialog", "t": "消しますか"})],
+              rows, [{"id": "assistant-msg-p4"}])
+assert [o["type"] for o in live] == ["b", "d"] and "消しますか" in live[1]["raw"], live
+# SDK が落とすものも受け取り、SDK への返し方は変えない
+caught = []
+token = _dropped.set(caught.append)
+assert LinkSession._chat_event(b'{"type":"dialog"}\n') is None and LinkSession._chat_event(b"broken\n") is None and LinkSession._chat_event(b"\n") is None
+assert LinkSession._chat_event(b'{"type":"event","event":"x"}\n') == {"type": "event", "event": "x"}
+_dropped.reset(token)
+assert [c["type"] for c in caught] == ["dialog", "malformed"], caught
 print("ok")
 
 
@@ -64,7 +101,7 @@ async def watching() -> None:
             opens.append(chat)
             opened.set()
             while (e := await signal.get()) != "cut":
-                yield {"event": e}
+                yield {"type": "event", "event": e}
 
         async def request(self, method, path):
             assert (method, path) == ("GET", "/chat/history?limit=30"), path
@@ -77,15 +114,18 @@ async def watching() -> None:
     b.handle({"op": "watch", "chats": [None]})
     await asyncio.sleep(1.3)
     assert [m["last"] for m in out] == [9], out
-    assert "1.5" not in str(out) and [o["seq"] for o in out[0]["odd"]] == [6]  # 位置の値は出さない
+    assert "1.5" not in str(out[0]["items"]) and [o["seq"] for o in out[0]["odd"]] == [6]
     signal.put_nowait("agent.status")
     signal.put_nowait("message.assistant")
     signal.put_nowait("delta.message_done")
     await asyncio.sleep(1.3)
     assert len(out) == 2, out
+    signal.put_nowait("delta.presentation")  # 知らない出来事でも見直す
+    await asyncio.sleep(1.3)
+    assert len(out) == 3 and [o["type"] for o in out[2]["live"]] == ["delta.presentation"] and not out[1]["live"], out
     signal.put_nowait("cut")
     await asyncio.sleep(1.5)
-    assert len(opens) == 2 and len(out) == 3, (opens, out)
+    assert len(opens) == 2 and len(out) == 4, (opens, out)
     b.handle({"op": "watch", "chats": []})
     assert not b.watches
 

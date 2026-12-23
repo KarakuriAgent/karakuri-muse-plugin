@@ -107,7 +107,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
                 type: "card" as const,
                 title: "まだ対応していない型",
                 blocks: [
-                  muted("Muse から来たもののうち、karakuri に出せていない型です。後で対応するときの手がかりに、型・日時・ID・データの項目名だけを控えています。中身は控えていません。"),
+                  muted("Muse から来たもののうち、まだ対応していない型です。会話には、届いたデータをそのまま出しています。ここには件数だけを出します。"),
                   { type: "table" as const, columns: ["型", "件数", "最後に来た日時"], rows: odd.map(([t, v]) => [t, String(v.count), new Date(v.at).toLocaleString("ja-JP")]) },
                 ],
               },

@@ -166,7 +166,7 @@ export class MuseConnection implements MuseTransport {
   }
 
   private receive(line: string): void {
-    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; odd?: OddItem[]; last?: number };
+    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; odd?: OddItem[]; live?: OddItem[]; last?: number };
     try {
       m = JSON.parse(line);
     } catch {
@@ -177,7 +177,7 @@ export class MuseConnection implements MuseTransport {
       this.set({ state: m.state, ...(m.muse ? { muse: m.muse } : {}), ...(m.error ? { error: m.error } : {}) });
       return;
     }
-    if (m.event === "spoken" && Array.isArray(m.items)) return this.o.onSpoken?.({ chat: m.chat ?? null, items: m.items, last: m.last ?? 0, odd: Array.isArray(m.odd) ? m.odd : [] });
+    if (m.event === "spoken" && Array.isArray(m.items)) return this.o.onSpoken?.({ chat: m.chat ?? null, items: m.items, last: m.last ?? 0, odd: Array.isArray(m.odd) ? m.odd : [], live: Array.isArray(m.live) ? m.live : [] });
     const job = m.id === undefined ? undefined : this.jobs.get(m.id);
     if (!job) return;
     if (m.event === "waiting") {

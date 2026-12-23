@@ -2,6 +2,7 @@
 import type { PluginKv } from "@karakuri/plugin-sdk";
 
 export interface OddItem {
+  /** 受信にだけ流れたものは 0 */
   seq: number;
   /** Muse の発言の ID。履歴から取り直すときに使う */
   id: string;
@@ -9,6 +10,8 @@ export interface OddItem {
   at: number | null;
   /** 項目名と値の種類だけ */
   shape: unknown;
+  /** 届いたままのデータ。会話に出すだけで、控えには残さない */
+  raw?: string;
 }
 export interface OddLog {
   /** 型ごとの、これまでの件数と最後に来た時刻 */
@@ -30,7 +33,7 @@ export async function readOdd(kv: PluginKv): Promise<OddLog> {
 export async function keepOdd(kv: PluginKv, chat: string | null, found: OddItem[]): Promise<boolean> {
   if (!found.length) return false;
   const log = await readOdd(kv);
-  const fresh = found.filter((f) => !log.items.some((i) => i.chat === chat && i.seq === f.seq));
+  const fresh = found.filter((f) => !log.items.some((i) => i.chat === chat && i.seq === f.seq && i.id === f.id));
   if (!fresh.length) return false;
   const types = new Map(Object.entries(log.types));
   for (const f of fresh) {
@@ -39,7 +42,7 @@ export async function keepOdd(kv: PluginKv, chat: string | null, found: OddItem[
     types.set(f.type, { count: (old?.count ?? 0) + 1, at: Math.max(old?.at ?? 0, at) });
   }
   const seen = new Map<string, number>();
-  const items = [...fresh.map((f) => ({ ...f, chat })).sort((a, b) => b.seq - a.seq), ...log.items].filter((i) => {
+  const items = [...fresh.map(({ raw: _, ...f }) => ({ ...f, chat })).sort((a, b) => b.seq - a.seq), ...log.items].filter((i) => {
     const n = (seen.get(i.type) ?? 0) + 1;
     seen.set(i.type, n);
     return n <= MAX_PER_TYPE;

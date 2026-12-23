@@ -19,7 +19,8 @@
 asleep は、Muse の VM に届かないとき（休んでいる）。SDK が起こす要求を送り、つなぎ直しを続ける。
   → {"op":"watch","chats":[null,"<uuid>"]}      Muse が自分から言ったことを見張る（null はメインチャット）。もう一度送ると見直す
   ← {"event":"spoken","chat":null,"last":123,"items":[{"seq":120,"id":"…","text":"…"}],
-     "odd":[{"seq":121,"id":"…","type":"…","at":0,"shape":{…}}]}   text が空なら、文字がなくて出せないもの。odd は対応していない型の控え（中身は入れない）
+     "odd":[{"seq":121,"id":"…","type":"…","at":0,"shape":{…},"raw":"…"}]}   text が空なら、文字がなくて出せないもの。odd は対応していない型のもの。shape は控え用の形だけ、raw は会話に出す生のデータ
+     ほかに "live":[…]（形は odd と同じで seq は 0）。履歴に残らず、受信にだけ流れた知らないもの
 
 rewritten は、流した delta をつないだものと全文が食い違うとき true。
 標準入力が閉じたら終わる。記録は標準エラーに出し、本文とトークンは書かない。
@@ -27,7 +28,9 @@ rewritten は、流した delta をつないだものと全文が食い違うと
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -38,8 +41,8 @@ from urllib.parse import quote
 
 # SDK の版は固定してあるので、返事を見分ける内部の部品もそのまま使う（send_and_wait は全文がそろうまで返さない）
 from musegadget import __version__, config, identity, tls
-from musegadget.link_client import DeviceDescription, HttpStreamError, Outcome, acknowledgement
-from musegadget.muse_turn import MuseTurn, _bare_message_id, _strip_controls
+from musegadget.link_client import DeviceDescription, HttpStreamError, LinkSession, Outcome, acknowledgement
+from musegadget.muse_turn import _ACTIVITY_CODES, _TERMINAL_TASK_STATUSES, MuseTurn, _bare_message_id, _strip_controls
 from musegadget.service import (
     Service, _follow, _reply_text, _ReplyReader, _retrieve, _stream_problem, _wait_for_event,
 )
@@ -127,6 +130,11 @@ KIND_KEYS = ("type", "kind", "mime_type", "message_kind", "visibility", "event_n
 KIND = re.compile(r"[A-Za-z][A-Za-z0-9_./+-]{0,59}")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,59}")
 MAX_SHAPE = 3_000
+MAX_RAW = 30_000
+# 中身のある一覧か辞書がこの名前で付いていたら、選択肢や確認とみなす。型を持たないことがあるので、名前で見る
+ASKING = re.compile(r"choice|option|button|action|confirm|approv|dialog|suggest|quick_repl", re.I)
+# 見直す合図にしない出来事。続けて何度も来るものと、持ち主の発言
+QUIET = ("delta.message_start", "delta.text_append", "agent.status", "task.status", "message.user")
 
 
 def shape(v, depth: int = 6):
@@ -146,6 +154,12 @@ def small_shape(v):
     return next((s for d in range(6, 0, -1) if len(json.dumps(s := shape(v, d))) <= MAX_SHAPE), "dict")
 
 
+def raw(e) -> str:
+    """届いたままのデータ。長すぎるときだけ切る"""
+    s = json.dumps(e, ensure_ascii=False, indent=2).encode("utf-8", "replace").decode()
+    return s if len(s) <= MAX_RAW else s[:MAX_RAW] + "\n…（長いため、ここまで）"
+
+
 def attached(v, depth: int = 6) -> str | None:
     """文字のほかに付いているものの型。履歴の行と payload の直下の type は、発言そのものの型なので見ない"""
     if not depth or not isinstance(v, (dict, list)):
@@ -163,10 +177,87 @@ def attached(v, depth: int = 6) -> str | None:
     return None
 
 
-def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
-    """履歴から、Muse が自分から言ったことと、対応していない型のものの控えを選ぶ。
+def asking(v, depth: int = 6) -> str | None:
+    """選択肢や確認らしい項目の名前。metadata の中も見る"""
+    if not depth or not isinstance(v, (dict, list)):
+        return None
+    for k, x in v.items() if isinstance(v, dict) else enumerate(v):
+        if x and isinstance(x, (dict, list)):
+            if isinstance(k, str) and NAME.fullmatch(k) and ASKING.search(k):
+                return k
+            if found := asking(x, depth - 1):
+                return found
+    return None
 
-    本文が空の item は、文字がなくて出せないもの。控えには中身を入れない。
+
+TEXT_EVENTS = ("delta.message_start", "delta.text_append", "delta.message_done", "message.user", "message.assistant")
+STATUS_EVENTS = ("agent.status", "task.status")
+KNOWN_STATUS = _ACTIVITY_CODES | _TERMINAL_TASK_STATUSES | {"queued", "pending", "created", "started", "running", "in_progress", "active"}
+BEATS = ("ping", "pong", "heartbeat", "keepalive", "keep_alive")
+MAX_STRAYS = 500
+
+
+def stray(e: dict) -> str | None:
+    """受信に流れてきたもののうち、知らないものの型。知っているものなら None"""
+    def safe(v) -> str:
+        return v if isinstance(v, str) and KIND.fullmatch(v) else "?"
+
+    if e.get("type") != "event":
+        return None if e.get("type") in BEATS else f"stream:{safe(e.get('type'))}"
+    name, payload = e.get("event"), e.get("payload")
+    if name in STATUS_EVENTS:
+        p = payload if isinstance(payload, dict) else {}
+        odd = [v for v in (p.get("activity_code"), p.get("status")) if v is not None and v not in KNOWN_STATUS]
+        return f"{name}:{safe(odd[0])}" if odd else f"{name}+{found}" if (found := asking(payload)) else None
+    if name in TEXT_EVENTS:
+        found = None if name == "message.user" else attached(payload) or asking(payload)
+        return f"{name}+{found}" if found else None
+    return safe(name)
+
+
+def _event_id(e: dict) -> str | None:
+    p = e.get("payload")
+    return _bare_message_id(e.get("message_id")) or (_bare_message_id(p.get("message_id")) if isinstance(p, dict) else None)
+
+
+def unseen(strays: list[tuple[str, dict]], events: list, odd: list[dict]) -> list[dict]:
+    """履歴からも出るものを除いた、受信にだけ流れたもの"""
+    rows = {(e.get("event_name"), i) for e in events if isinstance(e, dict) and (i := _event_id(e))}
+    shown = {_bare_message_id(o["id"]) for o in odd}
+    out = []
+    for kind, e in strays:
+        i = _event_id(e)
+        if i and (i in shown if e.get("event") in TEXT_EVENTS else (e.get("event"), i) in rows):
+            continue
+        at, text = e.get("occurred_at_ms"), raw(e)
+        out.append({"seq": 0, "id": "live:" + hashlib.sha256(text.encode()).hexdigest()[:16], "type": kind,
+                    "at": at if type(at) in (int, float) else time.time() * 1000, "shape": small_shape(e), "raw": text})
+    return out
+
+
+# SDK は type が event でないものを黙って落とす。見張りの受信でだけ、落とす前に受け取る
+_dropped: contextvars.ContextVar = contextvars.ContextVar("dropped", default=None)
+_sdk_chat_event = LinkSession._chat_event
+
+
+def _chat_event(line: bytes) -> dict | None:
+    event = _sdk_chat_event(line)
+    if event is None and (take := _dropped.get()) and line.strip():
+        try:
+            other = json.loads(line)
+        except (ValueError, RecursionError):
+            other = {"type": "malformed", "line": line.decode("utf-8", "replace")}
+        take(other if isinstance(other, dict) else {"type": "not-object", "value": other})
+    return event
+
+
+LinkSession._chat_event = staticmethod(_chat_event)
+
+
+def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
+    """履歴から、Muse が自分から言ったことと、対応していない型のものを選ぶ。
+
+    本文が空の item は、文字がなくて出せないもの。
 
     自分から言ったものは、返信先（reply_to_message_id）が実行の番号と同じになる。
     話しかけられての返事は、返信先が空で、実行の番号が持ち主の発言と結び付く（2026-12-23 に実物で確かめた）。
@@ -186,7 +277,7 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
     def keep(e, kind: str) -> None:
         at, mid = e.get("occurred_at_ms"), e.get("message_id")
         odd.append({"seq": e["seq"], "id": mid[:200] if isinstance(mid, str) else "", "type": kind,
-                    "at": at if type(at) in (int, float) else None, "shape": small_shape(e)})
+                    "at": at if type(at) in (int, float) else None, "shape": small_shape(e), "raw": raw(e)})
 
     for e in rows:
         name = e.get("event_name")
@@ -201,8 +292,10 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
             run = _bare_message_id(meta.get("root_message_execution_id"))
             kind, text = meta.get("message_kind"), e.get("display_text")
             text = _strip_controls(text).strip() if isinstance(text, str) else ""
-            public, extra = payload.get("visibility") == "public", attached(e)
-            if public and kind not in ("message", "commentary"):
+            public, extra = payload.get("visibility") == "public", attached(e) or asking(e)
+            if not public and kind != "commentary":
+                keep(e, "message:not-public")
+            elif public and kind not in ("message", "commentary"):
                 keep(e, f"message:{kind if isinstance(kind, str) and KIND.fullmatch(kind) else '?'}")
             elif public and kind == "message" and (extra or not text):
                 keep(e, f"message+{extra or 'empty'}")
@@ -280,8 +373,21 @@ class Bridge(Service):
                 self.watches[chat_id] = (asyncio.ensure_future(self._watch(chat_id, look)), look)
 
     async def _watch(self, chat_id: str | None, look: asyncio.Event) -> None:
-        """受信は合図にだけ使い、中身は履歴から取る。切れていた間の分も、つながったときに分かる"""
+        """発言の中身は履歴から取り、受信は合図に使う。切れていた間の分も、つながったときに分かる。
+
+        受信に流れた知らないものは strays にためて、履歴にないものを渡す。履歴を読めなければ、次に回す。
+        """
         wait = REWATCH_S[0]
+        strays: list[tuple[str, dict]] = []
+
+        def take(e: dict) -> None:
+            if kind := stray(e):
+                if len(strays) < MAX_STRAYS:
+                    strays.append((kind, e))
+                else:
+                    log.warning("too many unknown events; one dropped")
+                look.set()
+
         while True:
             session = self._routable()
             if session is None:
@@ -290,8 +396,11 @@ class Bridge(Service):
             opened = asyncio.Event()
 
             async def follow() -> None:
+                _dropped.set(take)
                 async for e in session.subscribe_chat(chat_id, opened=opened):
-                    if e.get("event") in ("message.assistant", "delta.message_done"):
+                    take(e)
+                    name = e.get("event")
+                    if isinstance(name, str) and name not in QUIET:  # 知らない出来事も合図にする
                         look.set()
 
             follower = asyncio.ensure_future(follow())
@@ -304,7 +413,7 @@ class Bridge(Service):
                     if look.is_set():
                         await asyncio.sleep(1)  # 続けて届く合図をまとめる
                         look.clear()
-                        await self._look(session, chat_id)
+                        await self._look(session, chat_id, strays)
                         wait = REWATCH_S[0]
             except Exception as e:  # noqa: BLE001 見張りの失敗で、会話を止めない
                 log.warning("watch failed: %s", type(e).__name__)
@@ -318,17 +427,19 @@ class Bridge(Service):
                 pass
             wait = min(wait * 2, REWATCH_S[1])
 
-    async def _look(self, session, chat_id: str | None) -> None:
+    async def _look(self, session, chat_id: str | None, strays: list) -> None:
         path = f"/chat/history?limit={HISTORY_LIMIT}" + (f"&session_id={quote(chat_id, safe='')}" if chat_id else "")
         r = await session.request("GET", path)
         result = r["response"].get("result") if r["ok"] and isinstance(r["response"], dict) else None
         events = result.get("chat_events") if isinstance(result, dict) else None
         if not isinstance(events, list):
             raise ValueError(f"history: HTTP {r['status']}")
-        # 履歴には位置情報なども入っている。渡すのは本文と番号と、データの形だけ
+        # 履歴には位置情報なども入っている。渡すのは本文と番号と、対応していない型のデータだけ
         items, last, odd = spoken(events, time.time() * 1000)
-        if last or not events:
-            self.emit({"event": "spoken", "chat": chat_id, "items": items, "last": last, "odd": odd})
+        live = unseen(strays, events, odd)
+        strays.clear()  # 上の取り出しからここまで await がないので、取りこぼさない
+        if last or not events or live:
+            self.emit({"event": "spoken", "chat": chat_id, "items": items, "last": last, "odd": odd, "live": live})
 
     async def _chat(self, rid, chat_id: str | None, text: str, hold_s: float) -> None:
         until = time.monotonic() + hold_s
