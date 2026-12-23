@@ -7,6 +7,13 @@ import { MODEL_ID } from "./server.js";
 
 const STOP = "relay-stop:";
 
+/** Muse に覚えてもらう文。README にも同じものを載せる */
+export const MEMORY_TEXT = [
+  "Muse ネットワークで相手から先にメッセージが届いたら、",
+  "メインチャットで、相手の名前と本文をそのまま私に知らせる。",
+  "私が頼むまで、相手に返事をしない。",
+].join("\n");
+
 const STATE: Record<MuseState, [string, UiTone]> = {
   stopped: ["止まっています", "zinc"],
   starting: ["準備中", "blue"],
@@ -89,6 +96,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
               hint: "Muse のメインチャットなどで Muse から話しかけてきたものを、選んだ Bot の発言として出します。Muse をモデルにした Bot を選び、設定の「プラグイン」でその Bot を許可してください",
             },
             { name: "network", label: "Muse ネットワークの取り次ぎを使う", type: "boolean", hint: "ほかの Bot が、道具「muse_network」で、つながっている相手への伝言をあなたの Muse に頼めるようになります" },
+            { name: "senderName", label: "伝言で名乗る名前（任意）", type: "text", hint: "入れると、相手への伝言の先頭に「（名前）からのメッセージです。」と付きます。承認カードの文面には出ません" },
             { name: "fromSchedule", label: "予定から始まったときも、取り次ぎを許す", type: "boolean" },
             { name: "fromEvents", label: "外からの知らせから始まったときも、取り次ぎを許す", type: "boolean", hint: "本人以外が書いた文をきっかけに、ほかの人へ送られることがあります" },
             { name: "fromChannels", label: "外部チャットから始まったときも、取り次ぎを許す", type: "boolean", hint: "同じく、本人以外の文がきっかけになります" },
@@ -98,6 +106,14 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
           ],
           values: { ...config },
           submit: { label: "保存", action: "save" },
+        },
+        {
+          type: "card",
+          title: "届いたメッセージを知らせてもらう（任意）",
+          blocks: [
+            muted("知り合いから Muse ネットワークで先に届いたメッセージを、Muse に知らせてもらうための文です。Muse アプリのメモリに貼り付けるか、Muse に「覚えておいて」と送ってください。上の「Muse が自分から言ったことを出す Bot」を選んでおくと、karakuri にも出ます。"),
+            { type: "markdown", text: `\`\`\`text\n${MEMORY_TEXT}\n\`\`\`` },
+          ],
         },
         ...(config.network
           ? [

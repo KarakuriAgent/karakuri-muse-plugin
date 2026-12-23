@@ -1,4 +1,5 @@
 import type { AgentToolContext, PluginKv, ToolContext, ToolResult } from "@karakuri/plugin-sdk";
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { type Config, DEFAULTS } from "../src/config.js";
 import { type ChatRequest, MuseError } from "../src/connection.js";
@@ -91,6 +92,20 @@ describe("道具 muse_network", () => {
     expect(r.chats).toHaveLength(6);
     r.advance(3_600_001);
     expect((await r.call({ contact: "x", message: "y" })).isError).toBeUndefined();
+  });
+
+  it("設定した名前を、相手に届く文の先頭で名乗る", async () => {
+    const r = await rig({ network: true, senderName: "ロボ花音" });
+    await r.send();
+    expect(r.chats[0]!.req.text).toContain("内容：\n> ロボ花音からのメッセージです。\n> 明日は空いてる？\n");
+    const none = await rig();
+    await none.send();
+    expect(none.chats[0]!.req.text).toContain("内容：\n> 明日は空いてる？\n");
+  });
+
+  it("README の貼り付け文は、画面と同じ", async () => {
+    const { MEMORY_TEXT } = await import("../src/pages.js");
+    expect(readFileSync(new URL("../README.md", import.meta.url), "utf8")).toContain(MEMORY_TEXT);
   });
 
   it("依頼文の見出しや指示を装えない。1 件ごとに別のチャットを使う", async () => {

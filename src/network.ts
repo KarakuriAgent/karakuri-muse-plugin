@@ -43,7 +43,9 @@ export const STATE_LABEL: Record<RelayState, string> = {
 };
 
 /** Bot が書いた文は行ごとに引用にし、依頼文の見出しや指示を装えないようにする */
-export function requestText(r: Pick<Relay, "id" | "contact" | "message">, botName: string): string {
+export function requestText(r: Pick<Relay, "id" | "contact" | "message">, botName: string, senderName = ""): string {
+  // 承認で見た文を変えず、名乗りだけを前に足す。相手に届く文なので、引用の中に入れる
+  const body = senderName ? `${senderName}からのメッセージです。\n${r.message}` : r.message;
   return [
     `[karakuri からの取り次ぎの依頼 ${r.id}]`,
     `持ち主の karakuri で動く Bot「${botName}」が書いた文です。持ち主本人の発言ではありません。`,
@@ -51,7 +53,7 @@ export function requestText(r: Pick<Relay, "id" | "contact" | "message">, botNam
     "",
     `相手：${r.contact}`,
     "内容：",
-    ...r.message.split(/\r\n|[\n\r\u2028\u2029]/).map((l) => `> ${l}`),
+    ...body.split(/\r\n|[\n\r\u2028\u2029]/).map((l) => `> ${l}`),
     "",
     "この内容にないことは、あなたの記憶やほかの会話から足さないでください。",
     "相手が見つからない、または追加の情報が要るときは送らず、その理由を failed で知らせてください。",
@@ -103,7 +105,7 @@ export class RelayDesk {
   }
 
   /** 送り終えるまで待たずに返る。失敗しても送り直さない */
-  send(id: string, botName: string): void {
+  send(id: string, botName: string, senderName = ""): void {
     const r = this.relays.get(id)!;
     const ac = new AbortController();
     this.aborts.set(id, ac);
@@ -112,7 +114,7 @@ export class RelayDesk {
       if (["waiting_muse", "sending"].includes(this.relays.get(id)?.state ?? "")) this.patch(id, { state });
     };
     void this.d.muse
-      .chat({ chat: randomUUID(), text: requestText(r, botName), holdSeconds: HOLD_SECONDS, signal: ac.signal, onSending: () => step("sending"), onAck: () => step("sent") })
+      .chat({ chat: randomUUID(), text: requestText(r, botName, senderName), holdSeconds: HOLD_SECONDS, signal: ac.signal, onSending: () => step("sending"), onAck: () => step("sent") })
       .then(
         ({ text }) => {
           step("sent");
@@ -263,7 +265,7 @@ export function createToolDriver(d: ToolDeps): ToolDriver {
         description: [
           "ユーザーの Muse に頼んで、Muse ネットワークでつながっている相手 1 人に伝言を送り、返事を受け取る。",
           "ユーザーに、相手に伝える・聞くよう頼まれたときだけ使う。送ると取り消せない。",
-          "message は相手にそのまま読まれる。頼まれていない個人的な情報を書かない。返事は後から届くので、待つために呼び直さない。",
+          "message は相手にそのまま読まれる。頼まれていない個人的な情報を書かない。名乗りも書かない（設定した名前が先頭に付く）。返事は後から届くので、待つために呼び直さない。",
         ].join("\n"),
         inputSchema: {
           type: "object",
@@ -294,7 +296,7 @@ export function createToolDriver(d: ToolDeps): ToolDriver {
         id = desk.prepare(ctx.agentId, contact, message).id;
         // 結果を待てると決まってから送る。先に送ると、待てなかったときに結果が届かない
         const waiting = await ctx.later({ ref: id, expiresAt: new Date(Date.now() + EXPIRE_MS + HOUR).toISOString() });
-        desk.send(id, name);
+        desk.send(id, name, c.senderName);
         return waiting;
       } catch (e) {
         if (id) desk.cancel(id);
