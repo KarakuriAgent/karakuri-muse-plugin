@@ -18,9 +18,11 @@ export interface Config extends NetworkConfig {
   uv: string;
   /** Muse が休んでいるときに実行するコマンド。空なら何もしない */
   sleepCommand: string;
+  /** Muse が自分から言ったことを出す Bot の ID。空なら出さない */
+  postTo: string;
 }
 
-export const DEFAULTS: Config = { port: 18917, uv: "", sleepCommand: "", network: false, fromSchedule: false, fromEvents: false, fromChannels: false, fromBots: false };
+export const DEFAULTS: Config = { port: 18917, uv: "", sleepCommand: "", postTo: "", network: false, fromSchedule: false, fromEvents: false, fromChannels: false, fromBots: false };
 
 /** 裏で動くサーバーの PATH には、Homebrew などの場所が入っていないことがある */
 export function findUv(set: string): string {
@@ -40,5 +42,5 @@ export function parseConfig(v: Record<string, unknown>): Config | string {
   const sleepCommand = text("sleepCommand");
   if (sleepCommand.length > 2_000) return "コマンドが長すぎます";
   const on = (k: string) => v[k] === true;
-  return { port, uv, sleepCommand, network: on("network"), fromSchedule: on("fromSchedule"), fromEvents: on("fromEvents"), fromChannels: on("fromChannels"), fromBots: on("fromBots") };
+  return { port, uv, sleepCommand, postTo: text("postTo").slice(0, 200), network: on("network"), fromSchedule: on("fromSchedule"), fromEvents: on("fromEvents"), fromChannels: on("fromChannels"), fromBots: on("fromBots") };
 }

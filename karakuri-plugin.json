@@ -3,9 +3,9 @@
   "name": "Muse",
   "version": "0.2.0",
   "apiVersion": 1,
-  "description": "持ち主の Meta Muse を Bot の 1 人として、いつもの画面で話せるようにします。ほかの Bot から、Muse ネットワークの相手への伝言も頼めます",
+  "description": "持ち主の Meta Muse を Bot の 1 人として、いつもの画面で話せるようにします。Muse から話しかけてきたものも出せます。ほかの Bot から、Muse ネットワークの相手への伝言も頼めます",
   "entry": "./src/index.ts",
-  "capabilities": ["tools", "events:read", "storage", "secrets", "ui"],
+  "capabilities": ["tools", "events:read", "bots:post", "storage", "secrets", "ui"],
   "ui": {
     "settingsTab": { "label": "Muse", "kind": "parts" }
   }

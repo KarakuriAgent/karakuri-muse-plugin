@@ -20,10 +20,11 @@ const STATE: Record<MuseState, [string, UiTone]> = {
 const muted = (text: string): UiBlock => ({ type: "text", text, style: "muted" });
 
 export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler {
-  const render = (showKey = false): UiPage => {
+  const render = async (showKey = false): Promise<UiPage> => {
     const a = app();
     if (!a) return { title: "Muse", blocks: [muted("準備中です")] };
-    const { config, key, status, waiting, serverError, pairCommand } = a.view();
+    const { config, key, status, waiting, serverError, postProblem, pairCommand } = a.view();
+    const bots = await a.botList();
     const relays = a.relays().slice(0, 10);
     const [label, tone] = STATE[status.state];
     const detail = serverError ?? status.error ?? (waiting ? `起きるのを待っている発言：${waiting} 件` : status.muse);
@@ -32,6 +33,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
       refreshSeconds: 10,
       blocks: [
         { type: "list", items: [{ title: "Muse との接続", ...(detail ? { subtitle: detail } : {}), badge: serverError ? { text: "動いていません", tone: "red" } : { text: label, tone } }] },
+        ...(postProblem ? [{ type: "text" as const, text: `Muse からの発言を出せていません：${postProblem}` }] : []),
         {
           type: "card",
           title: "1. ペアリング（最初の 1 回）",
@@ -79,6 +81,13 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
               type: "text",
               hint: "送りたい発言があるのに Muse が休んでいるとき、1 回だけ実行します。必要に応じて、通知を送るなどの処理に使えます",
             },
+            {
+              name: "postTo",
+              label: "Muse が自分から言ったことを出す Bot",
+              type: "select",
+              options: [{ value: "", label: "出さない" }, ...bots.map((b) => ({ value: b.id, label: b.name }))],
+              hint: "Muse のメインチャットなどで Muse から話しかけてきたものを、選んだ Bot の発言として出します。Muse をモデルにした Bot を選び、設定の「プラグイン」でその Bot を許可してください",
+            },
             { name: "network", label: "Muse ネットワークの取り次ぎを使う", type: "boolean", hint: "ほかの Bot が、道具「muse_network」で、つながっている相手への伝言をあなたの Muse に頼めるようになります" },
             { name: "fromSchedule", label: "予定から始まったときも、取り次ぎを許す", type: "boolean" },
             { name: "fromEvents", label: "外からの知らせから始まったときも、取り次ぎを許す", type: "boolean", hint: "本人以外が書いた文をきっかけに、ほかの人へ送られることがあります" },
@@ -111,7 +120,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
               },
             ]
           : []),
-        muted("Bot「Muse」との会話で Muse に送るのは、あなたが書いた本文だけです。送った文は Meta に渡ります。Bot の指示・karakuri の記憶・道具は、Muse には効きません。"),
+        muted("Bot「Muse」との会話で Muse に送るのは、あなたが書いた本文と、それが返事になる Muse 自身の発言の引用だけです。送った文は Meta に渡ります。Bot の指示・karakuri の記憶・道具は、Muse には効きません。"),
       ],
     };
   };
@@ -123,9 +132,9 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
       if (a && req.action.startsWith(STOP)) a.relayDesk()?.cancel(req.action.slice(STOP.length));
       if (req.action !== "save" || !a) return render();
       const c = parseConfig(req.values ?? {});
-      if (typeof c === "string") return { ...render(), toast: { text: c, kind: "error" } };
+      if (typeof c === "string") return { ...(await render()), toast: { text: c, kind: "error" } };
       await a.save(c);
-      return { ...render(), toast: { text: "保存しました", kind: "success" } };
+      return { ...(await render()), toast: { text: "保存しました", kind: "success" } };
     },
   };
 }

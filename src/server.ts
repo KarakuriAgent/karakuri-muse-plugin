@@ -6,6 +6,8 @@ import { MuseError, type MuseTransport } from "./connection.js";
 import type { OwnerGate, WireMessage } from "./gate.js";
 
 const MAX_BODY = 32 * 1024 * 1024;
+/** 橋が受け付ける長さ */
+const MAX_TEXT = 32_000;
 export const MODEL_ID = "muse";
 export const HOLD_SECONDS = 15 * 60;
 
@@ -20,6 +22,8 @@ export interface ServerDeps {
   gate: OwnerGate;
   muse: MuseTransport;
   chats: ChatMap;
+  /** 発言の前に添える文。Muse が受け付けたら used を呼ぶ */
+  quote?(sessionId: string): Promise<{ text: string; used(): void } | undefined>;
   logger: Logger;
   /** 返事が途切れないように、コメント行を送る間隔 */
   heartbeatMs?: number;
@@ -72,9 +76,12 @@ export function createMuseServer(d: ServerDeps): Server {
     const beat = setInterval(() => res.write(": wait\n\n"), d.heartbeatMs ?? 15_000);
     res.write(": start\n\n");
     try {
+      const quote = await d.quote?.(sessionId);
+      const quoted = quote && quote.text.length + claim.text.length <= MAX_TEXT ? quote : undefined;
       const r = await d.muse.chat({
         chat,
-        text: claim.text,
+        text: (quoted?.text ?? "") + claim.text,
+        onAck: () => quoted?.used(),
         holdSeconds: HOLD_SECONDS,
         signal: ac.signal,
         // 返事ではないので、思考の欄に出す

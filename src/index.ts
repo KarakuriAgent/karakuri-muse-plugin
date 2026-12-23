@@ -27,7 +27,7 @@ const plugin: KarakuriPlugin = {
     if (!a) return;
     botName = async (id) => (await rt.bots.list()).find((b) => b.id === id)?.name ?? id;
     unsubscribe = rt.events.subscribe((e) => a.onEvent(e));
-    await a.start();
+    await a.start(rt.bots);
   },
 
   stop() {

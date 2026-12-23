@@ -3,6 +3,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Logger } from "@karakuri/plugin-sdk";
+import type { SpokenBatch, SpokenItem } from "./spoken.js";
 
 export type MuseState = "stopped" | "starting" | "unpaired" | "connecting" | "asleep" | "connected" | "error";
 
@@ -60,6 +61,8 @@ export interface ConnectionOptions {
   onChange?(status: MuseStatus, waiting: number): void;
   /** Muse が、この機器のコマンドを呼んだ */
   onCommand?(name: string, params: Record<string, unknown>): { ok: boolean; payload?: unknown; error?: string };
+  /** Muse が自分から言ったこと（見たことのあるものも混ざる） */
+  onSpoken?(b: SpokenBatch): void;
   /** 落ちたときに起動し直すまで。既定は 5 秒から 5 分まで延ばす */
   retryMs?: [number, number];
 }
@@ -72,6 +75,7 @@ export class MuseConnection implements MuseTransport {
   private failures = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private running = false;
+  private watched: (string | null)[] = [];
 
   constructor(private readonly o: ConnectionOptions) {}
 
@@ -127,6 +131,12 @@ export class MuseConnection implements MuseTransport {
     });
   }
 
+  /** Muse が自分から言うのを見張るチャット。もう一度呼ぶと、履歴を見直す */
+  watch(chats: (string | null)[]): void {
+    this.watched = chats;
+    this.write({ op: "watch", chats });
+  }
+
   private write(m: unknown): void {
     this.child?.stdin?.write(`${JSON.stringify(m)}\n`);
   }
@@ -135,6 +145,7 @@ export class MuseConnection implements MuseTransport {
     this.set({ state: "starting" });
     const child = spawn(this.o.command, this.o.args, { env: this.o.env, stdio: ["pipe", "pipe", "pipe"] });
     this.child = child;
+    if (this.watched.length) this.watch(this.watched);
     let ended = false;
     const gone = (why: string) => {
       if (ended) return;
@@ -158,7 +169,7 @@ export class MuseConnection implements MuseTransport {
   }
 
   private receive(line: string): void {
-    let m: { id?: number; call?: string; name?: string; params?: Record<string, unknown>; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean };
+    let m: { id?: number; call?: string; name?: string; params?: Record<string, unknown>; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; last?: number };
     try {
       m = JSON.parse(line);
     } catch {
@@ -169,6 +180,7 @@ export class MuseConnection implements MuseTransport {
       this.set({ state: m.state, ...(m.muse ? { muse: m.muse } : {}), ...(m.error ? { error: m.error } : {}) });
       return;
     }
+    if (m.event === "spoken" && Array.isArray(m.items)) return this.o.onSpoken?.({ chat: m.chat ?? null, items: m.items, last: m.last ?? 0 });
     if (m.event === "command" && m.call && m.name) {
       let r: ReturnType<NonNullable<ConnectionOptions["onCommand"]>>;
       try {

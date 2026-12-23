@@ -3,8 +3,9 @@
 持ち主の Meta Muse を、[karakuri](https://github.com/KarakuriAgent/karakuri) の Bot の 1 人として、いつもの画面で話せるようにする外部プラグインです。
 
 - Bot ごとに Muse のサイドチャットが 1 つでき、返事は届いた分から出ます
-- Muse に送るのは、あなたが書いた本文だけです。予定・外からの知らせ・ほかの Bot の依頼・記憶の更新は送りません
+- Muse に送るのは、あなたが書いた本文だけです（Muse から話しかけてきたことへの返事には、その発言の引用を添えます）。予定・外からの知らせ・ほかの Bot の依頼・記憶の更新は送りません
 - Muse が休んでいたら発言を 15 分まで預かり、起きたら自動で送ります。待っている間は、画面で止めれば取り消せます
+- Muse から話しかけてきたものを、選んだ Bot の発言として出せます（最初はオフ）
 - ほかの Bot が、道具 `muse_network` で、Muse ネットワークの相手への伝言をあなたの Muse に頼めます（最初はオフ）
 
 設計は [docs/design.md](docs/design.md) にあります。
@@ -22,6 +23,16 @@
 2. 設定の「Muse」に出るコマンドをターミナルで実行し、スマホの Muse アプリの「設定 → Devices → ＋」で `MG-mac` を選びます（先に「Developer mode」の **Allow community devices** をオン）
 3. 同じ画面の値で、設定の「モデル」にプロバイダーとモデルを足します。`compat` も忘れずに入れてください
 4. Bot を作り、モデルにそれを選びます。道具は割り当てません
+
+## Muse から話しかけてきたものを出す（最初はオフ）
+
+1. 設定の「プラグイン」で、Muse が使ってよい Bot に、Muse をモデルにした Bot を足します
+2. 設定の「Muse」の「Muse が自分から言ったことを出す Bot」で、その Bot を選びます
+
+- Muse のメインチャットと、karakuri から始めた会話で、Muse が自分から言ったものだけを出します。Muse アプリであなたが話したことと、その返事は出しません
+- 選んだ時点より前のものは出しません。つながっていなかった間のものは、つながったときに出します
+- 新着と通知も普段の返信と同じように付きます。Muse アプリの通知もオンなら、両方に届きます
+- 見分けるために、Muse の会話の履歴を読みます。karakuri に渡すのは、Muse が自分から言ったものの本文だけです
 
 ## Muse が休んでいるとき
 
@@ -54,6 +65,7 @@ Muse は、しばらく使わないと休みます。SDK は起こす要求を�
 npm install
 npm run typecheck
 npm test
+uv run --no-project --python 3.13 --with "$(sed -n 's/^#   "\(musegadget.*\)",/\1/p' py/bridge.py)" python test/test_bridge.py   # 橋の試験
 python3 proto/try_chat.py   # 本物の Muse と話す（利用枠を少し使う）
 ```
 

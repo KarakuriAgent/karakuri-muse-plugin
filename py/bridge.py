@@ -19,6 +19,8 @@
 asleep は、Muse の VM に届かないとき（休んでいる）。SDK が起こす要求を送り、つなぎ直しを続ける。
   ← {"event":"command","call":"…","name":"karakuri.report","params":{…}}   MUSE_NETWORK=1 のときだけ
   → {"call":"…","ok":true,"payload":{…}}
+  → {"op":"watch","chats":[null,"<uuid>"]}      Muse が自分から言ったことを見張る（null はメインチャット）。もう一度送ると見直す
+  ← {"event":"spoken","chat":null,"last":123,"items":[{"seq":120,"id":"…","text":"…"}]}
 
 rewritten は、流した delta をつないだものと全文が食い違うとき true。
 標準入力が閉じたら終わる。記録は標準エラーに出し、本文とトークンは書かない。
@@ -34,11 +36,12 @@ import os
 import sys
 import time
 import uuid
+from urllib.parse import quote
 
 # SDK の版は固定してあるので、返事を見分ける内部の部品もそのまま使う（send_and_wait は全文がそろうまで返さない）
 from musegadget import __version__, config, identity, tls
 from musegadget.link_client import DeviceDescription, HttpStreamError, Outcome, acknowledgement
-from musegadget.muse_turn import MuseTurn
+from musegadget.muse_turn import MuseTurn, _bare_message_id, _strip_controls
 from musegadget.service import (
     Service, _follow, _reply_text, _ReplyReader, _retrieve, _stream_problem, _wait_for_event,
 )
@@ -52,6 +55,10 @@ POLL_S = 0.5
 MAX_TEXT = 32_000
 MAX_HOLD_S = 6 * 3600
 COMMAND_WAIT_S = 8
+HISTORY_LIMIT = 30
+NOT_READY_MS = 10 * 60_000
+REWATCH_S = (5, 300)
+MAX_WATCH = 8
 
 # MUSE_NETWORK=1 のときだけ、Muse に見せる
 REPORT = {
@@ -133,12 +140,48 @@ async def chat(session, chat_id: str, text: str, on_ack, on_delta) -> dict:
             await asyncio.wait(tasks, timeout=2)
 
 
+def spoken(events: list, now_ms: float) -> tuple[list[dict], int]:
+    """履歴から、Muse が自分から言ったことだけを選ぶ。
+
+    自分から言ったものは、返信先（reply_to_message_id）が実行の番号と同じになる。
+    話しかけられての返事は、返信先が空で、実行の番号が持ち主の発言と結び付く（2026-12-23 に実物で確かめた）。
+    まだ書き終わっていないものがあれば、その手前までを見たことにする。
+    """
+    rows = sorted((e for e in events if isinstance(e, dict) and type(e.get("seq")) is int), key=lambda e: e["seq"])
+    asked, items, last = set(), [], 0
+
+    def part(e, key) -> dict:
+        v = e.get(key)
+        return v if isinstance(v, dict) else {}
+
+    for e in rows:
+        if e.get("role") == "user":
+            run = part(part(e, "payload"), "metadata").get("root_message_execution_id")
+            asked |= {_bare_message_id(e.get("message_id")), _bare_message_id(run)}
+    for e in rows:
+        payload = part(e, "payload")
+        meta = part(payload, "metadata")
+        if e.get("role") == "assistant" and e.get("event_name") == "message.assistant":
+            at = e.get("occurred_at_ms")
+            if e.get("display_text_ready") is False and type(at) in (int, float) and now_ms - at < NOT_READY_MS:
+                break
+            run = _bare_message_id(meta.get("root_message_execution_id"))
+            text = e.get("display_text")
+            if (run and run == _bare_message_id(e.get("reply_to_message_id")) and run not in asked
+                    and meta.get("message_kind") == "message" and payload.get("visibility") == "public"
+                    and isinstance(e.get("message_id"), str) and isinstance(text, str) and text.strip()):
+                items.append({"seq": e["seq"], "id": e["message_id"], "text": _strip_controls(text).strip()})
+        last = e["seq"]
+    return items, last
+
+
 class Bridge(Service):
     """SDK の Service に、標準入出力の中継を足したもの"""
 
     def attach(self, emit) -> None:
         self.emit = emit
         self.jobs: dict[object, asyncio.Task] = {}
+        self.watches: dict[str | None, tuple[asyncio.Task, asyncio.Event]] = {}
         self.calls: dict[str, concurrent.futures.Future] = {}
         self.loop = asyncio.get_running_loop()
         self.network = os.environ.get("MUSE_NETWORK") == "1"
@@ -191,6 +234,8 @@ class Bridge(Service):
                 answer.set_result({k: m[k] for k in ("ok", "payload", "error") if k in m})
             return
         rid, op = m.get("id"), m.get("op")
+        if op == "watch":
+            return self._set_watch(m.get("chats"))
         if op == "cancel":
             if rid in self.jobs:
                 self.jobs[rid].cancel()
@@ -203,6 +248,64 @@ class Bridge(Service):
             return
         job = self.jobs[rid] = asyncio.ensure_future(self._chat(rid, m["session"], m["text"], m.get("hold_s", 0)))
         job.add_done_callback(lambda _: self.jobs.pop(rid, None))
+
+    def _set_watch(self, chats) -> None:
+        wanted = [c for c in chats if c is None or (isinstance(c, str) and c)][:MAX_WATCH] if isinstance(chats, list) else []
+        for chat_id in [c for c in self.watches if c not in wanted]:
+            self.watches.pop(chat_id)[0].cancel()
+        for chat_id in wanted:
+            if chat_id in self.watches:
+                self.watches[chat_id][1].set()
+            else:
+                look = asyncio.Event()
+                self.watches[chat_id] = (asyncio.ensure_future(self._watch(chat_id, look)), look)
+
+    async def _watch(self, chat_id: str | None, look: asyncio.Event) -> None:
+        """受信は合図にだけ使い、中身は履歴から取る。切れていた間の分も、つながったときに分かる"""
+        wait = REWATCH_S[0]
+        while True:
+            session = self._routable()
+            if session is None:
+                await asyncio.sleep(0.5)
+                continue
+            opened = asyncio.Event()
+
+            async def follow() -> None:
+                async for e in session.subscribe_chat(chat_id, opened=opened):
+                    if e.get("event") in ("message.assistant", "delta.message_done"):
+                        look.set()
+
+            follower = asyncio.ensure_future(follow())
+            try:
+                await _wait_for_event(opened, follower, OPEN_WAIT_S)
+                if opened.is_set():
+                    look.set()
+                while opened.is_set() and not follower.done():
+                    await _wait_for_event(look, follower, 60)
+                    if look.is_set():
+                        await asyncio.sleep(1)  # 続けて届く合図をまとめる
+                        look.clear()
+                        await self._look(session, chat_id)
+                        wait = REWATCH_S[0]
+            except Exception as e:  # noqa: BLE001 見張りの失敗で、会話を止めない
+                log.warning("watch failed: %s", type(e).__name__)
+            finally:
+                follower.cancel()
+                follower.add_done_callback(_retrieve)
+            await asyncio.sleep(wait)
+            wait = min(wait * 2, REWATCH_S[1])
+
+    async def _look(self, session, chat_id: str | None) -> None:
+        path = f"/chat/history?limit={HISTORY_LIMIT}" + (f"&session_id={quote(chat_id, safe='')}" if chat_id else "")
+        r = await session.request("GET", path)
+        result = r["response"].get("result") if r["ok"] and isinstance(r["response"], dict) else None
+        events = result.get("chat_events") if isinstance(result, dict) else None
+        if not isinstance(events, list):
+            raise ValueError(f"history: HTTP {r['status']}")
+        # 履歴には位置情報なども入っている。渡すのは本文と番号だけ
+        items, last = spoken(events, time.time() * 1000)
+        if last or not events:
+            self.emit({"event": "spoken", "chat": chat_id, "items": items, "last": last})
 
     async def _chat(self, rid, chat_id: str, text: str, hold_s: float) -> None:
         until = time.monotonic() + hold_s
@@ -287,9 +390,10 @@ async def main() -> int:
         return 1
     finally:
         listening.cancel()
-        for job in list(bridge.jobs.values()):
+        watches = [t for t, _ in bridge.watches.values()]
+        for job in [*bridge.jobs.values(), *watches]:
             job.cancel()
-        await asyncio.gather(listening, *bridge.jobs.values(), return_exceptions=True)
+        await asyncio.gather(listening, *bridge.jobs.values(), *watches, return_exceptions=True)
         lock.close()
     return 0
 
