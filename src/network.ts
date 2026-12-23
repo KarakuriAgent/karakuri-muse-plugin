@@ -34,7 +34,7 @@ export interface Relay {
 export const STATE_LABEL: Record<RelayState, string> = {
   waiting_muse: "Muse が起きるのを待っています（まだ送っていません）",
   sending: "Muse に頼んでいます",
-  sent: "Muse に頼みました。結果を待っています",
+  sent: "Muse に頼みました。相手の返事を待っています",
   waiting_owner: "Muse アプリでの確認を待っています",
   answered: "返事が来ました",
   failed: "送れませんでした",
@@ -55,7 +55,7 @@ export function requestText(r: Pick<Relay, "id" | "contact" | "message">, botNam
     "",
     "この内容にないことは、あなたの記憶やほかの会話から足さないでください。",
     "相手が見つからない、または追加の情報が要るときは送らず、その理由を failed で知らせてください。",
-    `結果は、この機器のコマンド karakuri.report に request_id=${r.id} を付けて知らせてください。相手の返事が来たら answered、持ち主の確認を待つときは waiting_owner、送れなかったら failed です。`,
+    `結果は、この機器のコマンド karakuri.report に request_id=${r.id} を付けて知らせてください。相手に送ったら sent、相手の返事が来たら answered、送る前に持ち主の確認が要るときは waiting_owner、送れなかったら failed です。`,
   ].join("\n");
 }
 
@@ -147,7 +147,7 @@ export class RelayDesk {
     if (DONE.includes(r.state)) return { ok: false, error: "this request is already closed" };
     if (r.state === "waiting_muse") return { ok: false, error: "this request has not been sent yet" };
     const status = p.status;
-    if (status !== "answered" && status !== "waiting_owner" && status !== "failed") return { ok: false, error: "status must be answered, waiting_owner or failed" };
+    if (status !== "sent" && status !== "answered" && status !== "waiting_owner" && status !== "failed") return { ok: false, error: "status must be sent, answered, waiting_owner or failed" };
     const text = typeof p.text === "string" ? p.text.trim().slice(0, MAX_REPORT) : "";
     if (status === "answered" && !text) return { ok: false, error: "text is required when status is answered" };
     this.patch(r.id, { state: status, ...(text ? { text } : {}) });

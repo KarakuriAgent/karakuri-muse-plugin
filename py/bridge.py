@@ -64,10 +64,11 @@ MAX_WATCH = 8
 REPORT = {
     "karakuri.report": {
         "description": "Report the outcome of a relay request that karakuri sent you (its request_id starts with mx_). "
-                       "Call it when the contact replies, when you are waiting for the owner's confirmation, or when it could not be sent.",
+                       "Call it when the message was sent to the contact, when the contact replies, "
+                       "when the owner must confirm before it is sent, or when it could not be sent.",
         "required": {
             "request_id": {"type": "string", "description": "The id in the relay request, exactly as given."},
-            "status": {"type": "string", "description": "answered, waiting_owner or failed."},
+            "status": {"type": "string", "description": "sent, answered, waiting_owner or failed."},
         },
         "optional": {"text": {"type": "string", "description": "The contact's reply in their own words, or the reason. Required for answered."}},
         "timeout_ms": 10000,

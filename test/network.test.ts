@@ -114,6 +114,8 @@ describe("取り次ぎの状態", () => {
     await tick();
     expect(r.desk.list()[0]).toMatchObject({ state: "sent", note: "聞いてみます" });
     expect(r.desk.report({ request_id: id, status: "waiting_owner" }).ok).toBe(true);
+    expect(r.desk.report({ request_id: id, status: "sent", text: "送りました" }).ok).toBe(true);
+    expect(r.desk.list()[0]?.state).toBe("sent");
     expect(r.desk.report({ request_id: id, status: "answered" }).ok).toBe(false);
     expect(r.desk.report({ request_id: id, status: "answered", text: "空いてるよ" }).ok).toBe(true);
     const out = text(await waited);
