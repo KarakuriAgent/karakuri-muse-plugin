@@ -23,7 +23,7 @@ SERVICE_UUID = "7fdd3d1c-38ea-46cf-8b46-314ecf5f240c"
 RX_UUID = "4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01"
 TX_UUID = "d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c"
 
-# MuseGadgetXXXXXX の代わりに名乗る名前。SDK の macOS 対応（meta/muse-gadget-sdk の PR 702）と同じ
+# MuseGadgetXXXXXX の代わりに名乗る名前。SDK で作業中の macOS 対応と同じ
 BLE_NAME = "MG-mac"
 ASSUMED_MTU = MAX_PACKET_BYTES + 3
 PERMISSION_WAIT_S = 90  # 初回は macOS が許可を求めるので、答えるまで待つ
