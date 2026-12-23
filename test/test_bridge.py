@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "py"))
-from bridge import LinkSession, _dropped, spoken, stray, unseen  # noqa: E402
+from bridge import LinkSession, _dropped, image_type, spoken, stray, unseen, users  # noqa: E402
 
 NOW = 1_800_000_000_000
 
@@ -29,7 +29,7 @@ assert items[0] == {"seq": 5, "id": "assistant-msg-p1", "text": "おはよう"},
 
 assert [(o["seq"], o["type"]) for o in odd] == [(6, "delta.presentation")], odd
 assert odd[0]["shape"]["payload"]["metadata"]["client_latitude"] == "num" and "1.5" not in str(odd[0]["shape"])
-assert '"client_latitude": 1.5' in odd[0]["raw"]  # 会話に出すほうは、届いたまま
+assert odd[0]["data"]["payload"]["metadata"]["client_latitude"] == 1.5  # 会話に出すほうは、届いたまま
 
 picture = {**row(12, "assistant", "p4", "p4", "p4", text=""), "payload": {**rows[4]["payload"], "metadata": {"message_kind": "message", "root_message_execution_id": "p4"},
            "attachments": [{"type": "image", "mime_type": "image/png", "url": "https://secret.example/x", "a@b.c": "秘密"}]}}
@@ -41,7 +41,7 @@ assert [(o["seq"], o["type"]) for o in odd] == [(12, "message+image/png"), (13, 
 assert odd[0]["shape"]["payload"]["attachments"] == [{"type": "image", "mime_type": "image/png", "url": "str", "?": "str"}]
 shapes = str([o["shape"] for o in odd])
 assert "secret" not in shapes and "写真" not in shapes and "秘密" not in shapes
-assert "https://secret.example/x" in odd[0]["raw"] and "秘密" in odd[0]["raw"]
+assert odd[0]["data"] is picture
 choice = row(16, "assistant", "p8", "p8", "p8")
 choice["payload"]["metadata"]["choices"] = [{"label": "はい"}, {"label": "いいえ"}]
 none = row(17, "assistant", "p9", "p9", "p9")
@@ -50,10 +50,15 @@ hidden = row(18, "assistant", "p10", "p10", "p10")
 hidden["payload"]["visibility"] = "private"
 items, _, odd = spoken([choice, none, hidden], NOW)
 assert [i["seq"] for i in items] == [16, 17], items
-assert [(o["seq"], o["type"]) for o in odd] == [(16, "message+choices"), (18, "message:not-public")] and "いいえ" in odd[0]["raw"], odd
+assert [(o["seq"], o["type"]) for o in odd] == [(16, "message+choices"), (18, "message:not-public")] and odd[0]["data"] is choice, odd
+tag = row(19, "assistant", "p11", "p11", "p11")
+tag["payload"]["metadata"]["display_tag"] = {"action": {"connection": {"x": 1}}}
+assert spoken([tag], NOW)[2] == []
+assert users([*rows, {"role": "user"}]) == [{"seq": 1, "text": "x"}, {"seq": 3, "text": "x"}]
+assert [image_type(b) for b in (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"RIFF0000WEBP", b"<svg")] == ["image/png", "image/jpeg", "image/webp", None]
 big = {**picture, "blob": {f"k{i}": {f"j{n}": {"x": 1} for n in range(40)} for i in range(40)}}
 o = spoken([big], NOW)[2][0]
-assert len(str(o["shape"])) < 4_000 and len(o["raw"]) < 30_100 and o["raw"].endswith("ここまで）")
+assert len(str(o["shape"])) < 4_000
 
 draft = row(10, "assistant", "p2", "p2", "p2", ready=False)
 after = row(11, "assistant", "p3", "p3", "p3")
@@ -76,7 +81,7 @@ assert [stray(e) for e in [
 # 履歴からも出るものは、二重に渡さない
 live = unseen([("a", ev("delta.presentation", "c1")), ("b", ev("delta.presentation", "zz")), ("c", ev("message.assistant", "p4")), ("d", {"type": "dialog", "t": "消しますか"})],
               rows, [{"id": "assistant-msg-p4"}])
-assert [o["type"] for o in live] == ["b", "d"] and "消しますか" in live[1]["raw"], live
+assert [o["type"] for o in live] == ["b", "d"] and live[1]["data"]["t"] == "消しますか", live
 # SDK が落とすものも受け取り、SDK への返し方は変えない
 caught = []
 token = _dropped.set(caught.append)
@@ -176,3 +181,40 @@ async def main_chat() -> None:
 
 asyncio.run(main_chat())
 print("main ok")
+
+
+async def images() -> None:
+    """Muse の中の画像だけを読む"""
+    import contextlib
+
+    import bridge as B
+
+    out, asked = [], []
+
+    class Stream:
+        def __init__(self, status, data):
+            self.status, self.data = status, data
+
+        async def __aiter__(self):
+            yield self.data
+
+    class Session:
+        @contextlib.asynccontextmanager
+        async def stream_http(self, method, path, **_):
+            asked.append((method, path))
+            yield Stream(404, b"") if "none" in path else Stream(200, b"<html>" if "html" in path else b"\xff\xd8\xff")
+
+    b = B.Bridge.__new__(B.Bridge)
+    b.attach(out.append)
+    b._routable = lambda: session
+    session = Session()
+    for i, path in enumerate(["workspace/a b.jpg", "workspace/none", "workspace/html", "workspace/../etc", "/etc/passwd", None]):
+        b.handle({"id": i, "op": "image", "path": path})
+    await asyncio.gather(*b.reading)
+    urls = {m["id"]: m.get("url") for m in out}
+    assert urls == {0: "data:image/jpeg;base64,/9j/", 1: None, 2: None, 3: None, 4: None, 5: None}, out
+    assert asked == [("GET", "/media/raw/workspace/a%20b.jpg"), ("GET", "/media/raw/workspace/none"), ("GET", "/media/raw/workspace/html")], asked
+
+
+asyncio.run(images())
+print("images ok")

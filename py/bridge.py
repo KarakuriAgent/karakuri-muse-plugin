@@ -19,8 +19,10 @@
 asleep は、Muse の VM に届かないとき（休んでいる）。SDK が起こす要求を送り、つなぎ直しを続ける。
   → {"op":"watch","chats":[null,"<uuid>"]}      Muse が自分から言ったことを見張る（null はメインチャット）。もう一度送ると見直す
   ← {"event":"spoken","chat":null,"last":123,"items":[{"seq":120,"id":"…","text":"…"}],
-     "odd":[{"seq":121,"id":"…","type":"…","at":0,"shape":{…},"raw":"…"}]}   text が空なら、文字がなくて出せないもの。odd は対応していない型のもの。shape は控え用の形だけ、raw は会話に出す生のデータ
+     "odd":[{"seq":121,"id":"…","type":"…","at":0,"shape":{…},"data":{…}}],"users":[{"seq":119,"text":"…"}]}   text が空なら、文字がなくて出せないもの。odd は対応していない型のもの。shape は控え用の形だけ、data は届いたまま。users は持ち主の発言
      ほかに "live":[…]（形は odd と同じで seq は 0）。履歴に残らず、受信にだけ流れた知らないもの
+  → {"id":2,"op":"image","path":"workspace/…"}   Muse の中の画像を読む
+  ← {"id":2,"event":"image","url":"data:image/…"}   読めなければ url がなく、error に理由
 
 rewritten は、流した delta をつないだものと全文が食い違うとき true。
 標準入力が閉じたら終わる。記録は標準エラーに出し、本文とトークンは書かない。
@@ -28,6 +30,7 @@ rewritten は、流した delta をつないだものと全文が食い違うと
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextvars
 import fcntl
 import hashlib
@@ -41,7 +44,7 @@ from urllib.parse import quote
 
 # SDK の版は固定してあるので、返事を見分ける内部の部品もそのまま使う（send_and_wait は全文がそろうまで返さない）
 from musegadget import __version__, config, identity, tls
-from musegadget.link_client import DeviceDescription, HttpStreamError, LinkSession, Outcome, acknowledgement
+from musegadget.link_client import DeviceDescription, Header, HttpStreamError, LinkSession, Outcome, acknowledgement
 from musegadget.muse_turn import _ACTIVITY_CODES, _TERMINAL_TASK_STATUSES, MuseTurn, _bare_message_id, _strip_controls
 from musegadget.service import (
     Service, _follow, _reply_text, _ReplyReader, _retrieve, _stream_problem, _wait_for_event,
@@ -59,6 +62,7 @@ HISTORY_LIMIT = 30
 NOT_READY_MS = 10 * 60_000
 REWATCH_S = (5, 300)
 MAX_WATCH = 8
+MAX_IMAGE = 1_450_000  # karakuri のカードに入る大きさ（base64 で 200 万文字）
 
 
 class ChatError(Exception):
@@ -130,7 +134,6 @@ KIND_KEYS = ("type", "kind", "mime_type", "message_kind", "visibility", "event_n
 KIND = re.compile(r"[A-Za-z][A-Za-z0-9_./+-]{0,59}")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,59}")
 MAX_SHAPE = 3_000
-MAX_RAW = 30_000
 # 中身のある一覧か辞書がこの名前で付いていたら、選択肢や確認とみなす。型を持たないことがあるので、名前で見る
 ASKING = re.compile(r"choice|option|button|action|confirm|approv|dialog|suggest|quick_repl", re.I)
 # 見直す合図にしない出来事。続けて何度も来るものと、持ち主の発言
@@ -152,12 +155,6 @@ def shape(v, depth: int = 6):
 
 def small_shape(v):
     return next((s for d in range(6, 0, -1) if len(json.dumps(s := shape(v, d))) <= MAX_SHAPE), "dict")
-
-
-def raw(e) -> str:
-    """届いたままのデータ。長すぎるときだけ切る"""
-    s = json.dumps(e, ensure_ascii=False, indent=2).encode("utf-8", "replace").decode()
-    return s if len(s) <= MAX_RAW else s[:MAX_RAW] + "\n…（長いため、ここまで）"
 
 
 def attached(v, depth: int = 6) -> str | None:
@@ -183,6 +180,8 @@ def asking(v, depth: int = 6) -> str | None:
         return None
     for k, x in v.items() if isinstance(v, dict) else enumerate(v):
         if x and isinstance(x, (dict, list)):
+            if k == "display_tag":  # ほかの Muse とのやりとりに付く札
+                continue
             if isinstance(k, str) and NAME.fullmatch(k) and ASKING.search(k):
                 return k
             if found := asking(x, depth - 1):
@@ -192,7 +191,7 @@ def asking(v, depth: int = 6) -> str | None:
 
 TEXT_EVENTS = ("delta.message_start", "delta.text_append", "delta.message_done", "message.user", "message.assistant")
 STATUS_EVENTS = ("agent.status", "task.status")
-KNOWN_STATUS = _ACTIVITY_CODES | _TERMINAL_TASK_STATUSES | {"queued", "pending", "created", "started", "running", "in_progress", "active"}
+KNOWN_STATUS = _ACTIVITY_CODES | _TERMINAL_TASK_STATUSES | {"queued", "pending", "pending_init", "created", "started", "running", "in_progress", "active"}
 BEATS = ("ping", "pong", "heartbeat", "keepalive", "keep_alive")
 MAX_STRAYS = 500
 
@@ -215,6 +214,23 @@ def stray(e: dict) -> str | None:
     return safe(name)
 
 
+def image_type(data: bytes) -> str | None:
+    """中身の先頭で見分ける。申告された型は使わない"""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return "image/webp" if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else None
+
+
+def users(events: list) -> list[dict]:
+    """持ち主の発言。選択肢に答えたかを見分けるのに使う"""
+    return [{"seq": e["seq"], "text": e["display_text"] if isinstance(e.get("display_text"), str) else ""}
+            for e in events if isinstance(e, dict) and e.get("role") == "user" and type(e.get("seq")) is int]
+
+
 def _event_id(e: dict) -> str | None:
     p = e.get("payload")
     return _bare_message_id(e.get("message_id")) or (_bare_message_id(p.get("message_id")) if isinstance(p, dict) else None)
@@ -229,9 +245,9 @@ def unseen(strays: list[tuple[str, dict]], events: list, odd: list[dict]) -> lis
         i = _event_id(e)
         if i and (i in shown if e.get("event") in TEXT_EVENTS else (e.get("event"), i) in rows):
             continue
-        at, text = e.get("occurred_at_ms"), raw(e)
+        at, text = e.get("occurred_at_ms"), json.dumps(e)
         out.append({"seq": 0, "id": "live:" + hashlib.sha256(text.encode()).hexdigest()[:16], "type": kind,
-                    "at": at if type(at) in (int, float) else time.time() * 1000, "shape": small_shape(e), "raw": text})
+                    "at": at if type(at) in (int, float) else time.time() * 1000, "shape": small_shape(e), "data": e})
     return out
 
 
@@ -277,7 +293,7 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
     def keep(e, kind: str) -> None:
         at, mid = e.get("occurred_at_ms"), e.get("message_id")
         odd.append({"seq": e["seq"], "id": mid[:200] if isinstance(mid, str) else "", "type": kind,
-                    "at": at if type(at) in (int, float) else None, "shape": small_shape(e), "raw": raw(e)})
+                    "at": at if type(at) in (int, float) else None, "shape": small_shape(e), "data": e})
 
     for e in rows:
         name = e.get("event_name")
@@ -312,6 +328,7 @@ class Bridge(Service):
     def attach(self, emit) -> None:
         self.emit = emit
         self.jobs: dict[object, asyncio.Task] = {}
+        self.reading: set[asyncio.Task] = set()
         self.watches: dict[str | None, tuple[asyncio.Task, asyncio.Event]] = {}
         self.locks: dict[str | None, asyncio.Lock] = {}
 
@@ -348,6 +365,11 @@ class Bridge(Service):
         rid, op = m.get("id"), m.get("op")
         if op == "watch":
             return self._set_watch(m.get("chats"))
+        if op == "image":
+            job = asyncio.ensure_future(self._image(rid, m.get("path")))
+            self.reading.add(job)
+            job.add_done_callback(self.reading.discard)
+            return
         if op == "cancel":
             if rid in self.jobs:
                 self.jobs[rid].cancel()
@@ -439,7 +461,31 @@ class Bridge(Service):
         live = unseen(strays, events, odd)
         strays.clear()  # 上の取り出しからここまで await がないので、取りこぼさない
         if last or not events or live:
-            self.emit({"event": "spoken", "chat": chat_id, "items": items, "last": last, "odd": odd, "live": live})
+            self.emit({"event": "spoken", "chat": chat_id, "items": items, "last": last, "odd": odd, "live": live, "users": users(events)})
+
+    async def _image(self, rid, path) -> None:
+        """Muse の VM の中の画像を読む。読むだけで、何も変えない"""
+        try:
+            if not (isinstance(path, str) and path.startswith("workspace/") and ".." not in path.split("/")):
+                raise ValueError("path")
+            session = self._routable()
+            if session is None:
+                raise ConnectionError("not connected")
+            async with session.stream_http("GET", "/media/raw/" + quote(path), headers=[Header("Accept", "image/*")],
+                                           max_buffer_bytes=MAX_IMAGE) as stream:
+                if stream.status != 200:
+                    raise ValueError(f"HTTP {stream.status}")
+                data = b""
+                async for chunk in stream:
+                    data += chunk
+                    if len(data) > MAX_IMAGE:
+                        raise ValueError("too large")
+            mime = image_type(data)
+            if not mime:
+                raise ValueError("not an image")
+            self.emit({"id": rid, "event": "image", "url": f"data:{mime};base64,{base64.b64encode(data).decode()}"})
+        except Exception as e:  # noqa: BLE001 画像が読めなくても、会話を止めない
+            self.emit({"id": rid, "event": "image", "error": str(e)[:200] or type(e).__name__})
 
     async def _chat(self, rid, chat_id: str | None, text: str, hold_s: float) -> None:
         until = time.monotonic() + hold_s
@@ -525,7 +571,7 @@ async def main() -> int:
     finally:
         listening.cancel()
         watches = [t for t, _ in bridge.watches.values()]
-        for job in [*bridge.jobs.values(), *watches]:
+        for job in [*bridge.jobs.values(), *bridge.reading, *watches]:
             job.cancel()
         await asyncio.gather(listening, *bridge.jobs.values(), *watches, return_exceptions=True)
         lock.close()

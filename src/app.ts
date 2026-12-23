@@ -50,7 +50,8 @@ export class MuseApp {
       kv: this.d.kv,
       logger: this.d.logger,
       botId: (chat) => this.chats.byChat(chat)?.botId,
-      post: (i) => bots.post(i),
+      bots,
+      image: async (path) => this.connection?.image(path),
       retry: () => this.watch(),
       onChange: () => this.d.onChange(),
     });

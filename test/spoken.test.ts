@@ -1,6 +1,7 @@
-import type { PluginKv, PluginPostInput, PluginPostResult } from "@karakuri/plugin-sdk";
+import type { PluginKv, PluginPostInput, PluginPostResult, PluginPostUpdate } from "@karakuri/plugin-sdk";
 import { expect, it } from "vitest";
 import { keepOdd, readOdd } from "../src/odd.js";
+import { closedChoices } from "../src/cards.js";
 import { Spoken } from "../src/spoken.js";
 
 const silent = { debug() {}, info() {}, warn() {}, error() {} };
@@ -17,8 +18,17 @@ function rig() {
   let answer: PluginPostResult = { accepted: true, messageId: "m" };
   let retries = 0;
   const bots = new Map<string | null, string>([[null, "muse"], ["side", "work"]]);
-  const s = new Spoken({ kv, logger: silent, botId: (chat) => bots.get(chat), retry: () => retries++, onChange() {}, retryMs: 1, liveMs: 20, post: async (i) => (answer.accepted && posted.push(i), answer) });
-  return { s, kv, bots, posted, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries };
+  const updated: PluginPostUpdate[] = [];
+  const removed: string[] = [];
+  const old: { id: string; text: string; at: string }[] = [];
+  const bots_ = {
+    post: async (i: PluginPostInput) => (answer.accepted ? (posted.push(i), { ...answer, messageId: `m${posted.length}` }) : answer),
+    update: async (u: PluginPostUpdate) => (updated.push(u), true),
+    remove: async (_b: string, id: string) => (removed.push(id), true),
+    posted: async () => ({ messages: old }),
+  };
+  const s = new Spoken({ kv, logger: silent, botId: (chat) => bots.get(chat), retry: () => retries++, onChange() {}, retryMs: 1, liveMs: 20, bots: bots_, image: async (p) => (p.includes("lost") ? undefined : `data:image/png;base64,${p}`) });
+  return { s, kv, bots, posted, updated, removed, old, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries };
 }
 const item = (seq: number) => ({ seq, id: `id${seq}`, text: `発言${seq}` });
 
@@ -58,7 +68,7 @@ it("それぞれのチャットの Bot に出す。まだだれも話してい�
   expect(r.posted.map((p) => [p.botId, p.text])).toEqual([["muse", "発言1"], ["work", "発言2"]]);
 });
 
-const odd = (seq: number, raw = `{"n":${seq}}`) => ({ seq, id: `id${seq}`, type: "card", at: 1_000 + seq, shape: { payload: "dict" }, raw });
+const odd = (seq: number, data: unknown = { n: seq }, type = "card") => ({ seq, id: `id${seq}`, type, at: 1_000 + seq, shape: { payload: "dict" }, data });
 
 it("対応していない型は、届いたままのデータを 1 度だけ出し、控えには中身を残さない", async () => {
   const r = rig();
@@ -72,12 +82,12 @@ it("対応していない型は、届いたままのデータを 1 度だけ出�
   await r.s.receive(b);
   await r.s.receive(b);
   expect(r.posted).toHaveLength(3);
-  expect(r.texts()[0]).toBe('対応していない型：`card`\n\n```json\n{"n":2}\n```');
+  expect(r.texts()[0]).toBe('対応していない型：`card`\n\n```json\n{\n  "n": 2\n}\n```');
   expect(r.texts()[1]).toBe("発言3");
-  expect(r.texts()[2]).toMatch(/"n":3[^]*"n":4[^]*"n":5/);
+  expect(r.texts()[2]).toMatch(/"n": 3[^]*"n": 4[^]*"n": 5/);
   const log = await readOdd(r.kv);
   expect(log.types).toEqual({ card: { count: 4, at: 1_005 } });
-  expect(JSON.stringify(log)).not.toContain("raw");
+  expect(JSON.stringify(log)).not.toContain("data");
 });
 
 it("前の版から上げたら、履歴に残っている対応していないものも出す。発言は出し直さない", async () => {
@@ -86,25 +96,25 @@ it("前の版から上げたら、履歴に残っている対応していない�
   const b = { chat: null, items: [item(8)], last: 9, odd: [odd(7), odd(8)] };
   await r.s.receive(b);
   await r.s.receive(b);
-  expect(r.texts()).toEqual([expect.stringMatching(/"n":7[^]*"n":8/)]);
+  expect(r.texts()).toEqual([expect.stringMatching(/"n": 7[^]*"n": 8/)]);
   expect(await r.kv.get("seen:main")).toBe(9);
 });
 
 it("受信にだけ流れたものは、間を空けてまとめて出し、出せなければ残しておく", async () => {
   const r = rig();
   await r.kv.set("seen:main", 0);
-  const live = (n: number) => ({ ...odd(0, `{"live":${n}}`), id: `live:${n}` });
+  const live = (n: number) => ({ ...odd(0, { live: n }), id: `live:${n}` });
   const send = (...ns: number[]) => r.s.receive({ chat: null, items: [], last: 0, live: ns.map(live) });
   r.answer({ accepted: false, reason: "not_allowed" });
   await send(1);
   r.answer({ accepted: true, messageId: "m" });
   await send(2);
-  expect(r.texts()).toEqual([expect.stringMatching(/"live":1[^]*"live":2/)]);
+  expect(r.texts()).toEqual([expect.stringMatching(/"live": 1[^]*"live": 2/)]);
   await send(3);
   await send(4);
   expect(r.posted).toHaveLength(1);
   await new Promise((f) => setTimeout(f, 60));
-  expect(r.texts().slice(1)).toEqual([expect.stringMatching(/"live":3[^]*"live":4/)]);
+  expect(r.texts().slice(1)).toEqual([expect.stringMatching(/"live": 3[^]*"live": 4/)]);
   expect((await readOdd(r.kv)).types.card!.count).toBe(4);
 });
 
@@ -128,4 +138,100 @@ it("控えは、よく来る型で埋まらず、全部で 200 件まで", async
   await keepOdd(kv, null, Array.from({ length: 300 }, (_, n) => o(200 + n, `t${n % 20}`)));
   log = await readOdd(kv);
   expect(log.items).toHaveLength(200);
+});
+
+const option = (seq: number, text = "どうする？") => ({
+  ...odd(seq, { seq, display_text: text, payload: { metadata: { display_tag: { action: {} } }, widgets: [{ kind: "option", data: { options: ["はい", "いいえ"] } }] } }, "message+option"),
+});
+const widget = (seq: number, kind: string, data: object) => odd(seq, { seq, payload: { kind, data } }, "delta.presentation");
+const image = (seq: number, path = "a.webp") => widget(seq, "image", { images: [{ label: "漫画", path: `sandbox://workspace/${path}` }] });
+const link = (seq: number) => widget(seq, "external_link", { url: "https://luma.com/x", fallback_text: "[集まり](https://luma.com/x)" });
+
+it("選択肢・画像・リンクを、発言に添えて出す。知っている飾りは出さない", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  await r.s.receive({
+    chat: null,
+    items: [{ ...item(1), text: "どうする？" }, item(4)],
+    last: 6,
+    odd: [option(1), image(2), image(3, "lost.webp"), odd(4, { payload: { metadata: { display_tag: {} } } }, "message+action"), link(5), odd(6, {}, "model_lock.updated")],
+  });
+  expect(r.posted.map((p) => [p.text, p.card?.blocks])).toEqual([
+    ["どうする？", [{ type: "buttons", buttons: [{ label: "はい", say: true }, { label: "いいえ", say: true }] }]],
+    ["画像：漫画", [{ type: "image", url: "data:image/png;base64,workspace/a.webp", alt: "漫画" }]],
+    ["画像：漫画", [expect.objectContaining({ type: "text", style: "muted" })]],
+    ["発言4", undefined],
+    ["[集まり](<https://luma.com/x>)", undefined],
+  ]);
+  expect(r.posted[0]!.card!.waiting).toBe(true);
+});
+
+it("知らない形の部品と、危ないリンクは、届いたまま出す", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  await r.s.receive({ chat: null, items: [], last: 2, live: [odd(0, { payload: { kind: "confirm_needed" } }, "peer.activity_added")], odd: [widget(1, "map", {}), widget(2, "external_link", { url: "javascript:x" })] });
+  expect(r.texts()).toEqual([expect.stringContaining("確認が要る"), expect.stringMatching(/^対応していない型[^]*"map"[^]*javascript:x/)]);
+});
+
+it("選択肢の後に持ち主が何か言ったら、ボタンを外す", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  await r.s.receive({ chat: null, items: [], last: 3, odd: [option(3)], users: [{ seq: 2, text: "いいえ" }] });
+  expect(r.posted[0]!.text).toBe("選択肢：はい / いいえ");
+  expect(r.updated).toEqual([]);
+  await r.s.receive({ chat: null, items: [], last: 4, users: [{ seq: 2, text: "いいえ" }, { seq: 4, text: "はい" }] });
+  expect(r.updated).toEqual([{ botId: "muse", messageId: "m1", card: closedChoices(["はい", "いいえ"], "はい") }]);
+  await r.s.receive({ chat: null, items: [], last: 5, users: [{ seq: 4, text: "はい" }] });
+  expect(r.updated).toHaveLength(1);
+});
+
+it("確認を 1 度だけ出し、答えが出たら書き換える", async () => {
+  const r = rig();
+  const display = {
+    card_title: "写真を受け取りますか？",
+    action_description: "承認するまで開きません。",
+    request_preview_document: { blocks: [{ type: "fields", rows: [{ label: "送信元", value: "めい" }] }, { type: "attachments", items: [{ kind: "image", file_name: "a.webp", resource: { url: "sandbox://workspace/p.jpg" } }] }, { type: "new" }] },
+  };
+  const ask = (id: string, more = {}) => ({ approval_id: id, scope: { session_scope_id: "side" }, status: "pending", display, ...more });
+  const snap = (chat: string | null, pending: object[], recent: object[] = []) =>
+    r.s.receive({ chat, items: [], last: 0, live: [odd(0, { payload: { pending_approvals: pending, recent_approvals: recent } }, "approvals.snapshot")] });
+  await snap(null, [ask("a"), ask("b")], [ask("old", { status: "approved" })]);
+  await snap("side", [ask("a"), ask("b")]);
+  expect(r.posted.map((p) => [p.botId, p.text])).toEqual(Array(2).fill(["work", "Muse が確認を求めています：写真を受け取りますか？"]));
+  expect(r.posted[0]!.card).toMatchObject({ waiting: true, title: "写真を受け取りますか？" });
+  expect(r.posted[0]!.card!.blocks.map((b) => b.type)).toEqual(["text", "table", "image", "text", "text"]);
+  await snap(null, [], [ask("a", { status: "approved" })]);
+  expect(r.updated.map((u) => [u.messageId, u.text])).toEqual([
+    ["m1", "Muse の確認：写真を受け取りますか？（許可しました）"],
+    ["m2", "Muse の確認：写真を受け取りますか？（もう待っていません（期限切れか、取り消し））"],
+  ]);
+  await snap(null, []);
+  expect(r.updated).toHaveLength(2);
+  // 形の分からない確認は、届いたまま出す
+  await r.s.receive({ chat: null, items: [], last: 0, live: [odd(0, { payload: { what: 1 } }, "approval.requested")] });
+  expect(r.texts().at(-1)).toContain("approval.requested");
+});
+
+it("前の版が生のまま出した発言を、カードに置き換えるか、消す", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 9);
+  const raw = (o: { type: string; data?: unknown }, json = JSON.stringify(o.data, null, 2)) => `対応していない型：\`${o.type}\`\n\n\`\`\`json\n${json}\n\`\`\``;
+  const cut = '{\n  "pending_approvals": [],\n  "x\n…（長いため、ここまで）';
+  const put = (id: string, ...t: string[]) => r.old.push({ id, text: t.join("\n\n"), at: "" });
+  const lock = { type: "model_lock.updated", data: {} };
+  put("gone", raw(lock), raw({ type: "approvals.snapshot" }, cut));
+  put("mixed", raw(option(3)), raw(link(4)), raw(odd(5)), raw(lock));
+  put("pic", raw(image(6)));
+  put("same", raw(odd(7)));
+  put("said", "どうする？");
+  const b = { chat: null, items: [], last: 9, users: [{ seq: 8, text: "うす" }] };
+  await r.s.receive(b);
+  await r.s.receive(b);
+  expect(r.removed).toEqual(["gone"]);
+  expect(r.updated).toEqual([
+    { botId: "muse", messageId: "said", card: closedChoices(["はい", "いいえ"]) },
+    { botId: "muse", messageId: "mixed", text: `[集まり](<https://luma.com/x>)\n\n${raw(odd(5))}`, card: null },
+    { botId: "muse", messageId: "pic", text: "画像：漫画", card: { blocks: [{ type: "image", url: "data:image/png;base64,workspace/a.webp", alt: "漫画" }] } },
+  ]);
+  expect(r.posted).toEqual([]);
 });

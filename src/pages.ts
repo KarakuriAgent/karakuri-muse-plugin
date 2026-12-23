@@ -105,9 +105,9 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
           ? [
               {
                 type: "card" as const,
-                title: "まだ対応していない型",
+                title: "文字のほかに届いたもの",
                 blocks: [
-                  muted("Muse から来たもののうち、まだ対応していない型です。会話には、届いたデータをそのまま出しています。ここには件数だけを出します。"),
+                  muted("Muse から来た、ふつうの文字の発言ではないものの件数です。対応しているものは会話にカードで出し、知らないものは届いたデータをそのまま出します。会話に要らないと分かったもの（モデルの状態など）は、ここで数えるだけです。"),
                   { type: "table" as const, columns: ["型", "件数", "最後に来た日時"], rows: odd.map(([t, v]) => [t, String(v.count), new Date(v.at).toLocaleString("ja-JP")]) },
                 ],
               },

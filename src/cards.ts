@@ -1,0 +1,151 @@
+// Muse から届いた型を、会話に出す形に直す。新しい型に対応するときは、ここに足す
+import type { PluginBlock, PluginCard } from "@karakuri/plugin-sdk";
+
+/** 会話に出す形。choices は、カードに答えのボタンとして並ぶ選択肢 */
+export interface View {
+  text: string;
+  card?: PluginCard;
+  choices?: string[];
+}
+/** quiet は会話に出さないもの、raw は知らないもの（届いたまま出す） */
+export type Shown = View | "quiet" | "raw";
+
+/** Muse の中の画像を取り寄せる。取れなければ undefined */
+export type FetchImage = (path: string) => Promise<string | undefined>;
+
+type Obj = Record<string, unknown>;
+const obj = (v: unknown): Obj => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Obj) : {});
+const list = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(obj) : []);
+const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+const pathOf = (v: unknown): string => str(v).replace(/^sandbox:\/\//, "");
+
+/** 中身を見て、会話に出さなくてよいと分かったもの。設定の画面で件数だけ見られる */
+const QUIET = new Set(["model_lock.updated", "service.notice", "task.status:pending_init", "peer.contact_updated"]);
+
+export const choiceButtons = (choices: string[]): PluginBlock => ({ type: "buttons", buttons: choices.map((label) => ({ label, say: true })) });
+
+/** 答え終わった選択肢。answer は、並んでいた中から選んだもの */
+export function closedChoices(choices: string[], answer?: string): PluginCard {
+  return { blocks: [{ type: "text", text: choices.map((c) => `・${c}`).join("\n") }, { type: "text", text: answer ? `「${answer}」と答えました` : "この選択肢は、もう過ぎています", style: "muted" }] };
+}
+
+async function widget(w: Obj, image: FetchImage): Promise<View | undefined> {
+  const data = obj(w.data);
+  if (w.kind === "option") {
+    // ボタンの文字はそのまま発言になる。切り詰められる長さのものがあれば、ボタンにしない
+    const choices = [...new Set((Array.isArray(data.options) ? data.options : []).map(str))].filter(Boolean);
+    if (!choices.length || choices.some((c) => c.length > 200)) return undefined;
+    return { text: `選択肢：${choices.join(" / ")}`, choices, card: { waiting: true, blocks: [choiceButtons(choices)] } };
+  }
+  if (w.kind === "external_link") {
+    const url = str(data.url);
+    if (!/^https?:\/\/[^\s<>]+$/.test(url)) return undefined;
+    const label = /^\[([^\]]+)\]\(/.exec(str(data.fallback_text) || str(w.fallback_text))?.[1];
+    return { text: label ? `[${label}](<${url}>)` : url };
+  }
+  if (w.kind === "image") {
+    const images = list(data.images);
+    if (!images.length) return undefined;
+    const names = images.map((i) => str(i.label) || "画像");
+    const blocks = await Promise.all(images.map(async (i, n) => picture(await image(pathOf(i.path)), names[n]!)));
+    return { text: names.map((n) => `画像：${n}`).join("\n"), card: { blocks } };
+  }
+  return undefined;
+}
+
+const picture = (url: string | undefined, alt: string): PluginBlock =>
+  url ? { type: "image", url, alt } : { type: "text", text: `「${alt}」は取り寄せられませんでした。Muse アプリで見てください`, style: "muted" };
+
+/** いくつかの形を 1 つの発言にまとめる */
+export function merge(views: View[]): View {
+  const cards = views.flatMap((v) => (v.card ? [v.card] : []));
+  const choices = views.flatMap((v) => v.choices ?? []);
+  return {
+    text: views.map((v) => v.text).filter(Boolean).join("\n\n"),
+    ...(cards.length ? { card: { ...(cards[0]!.title ? { title: cards[0]!.title } : {}), blocks: cards.flatMap((c) => c.blocks), ...(cards.some((c) => c.waiting) ? { waiting: true } : {}) } } : {}),
+    ...(choices.length ? { choices } : {}),
+  };
+}
+
+/** 承認のほかの型。type は橋が付けた名前 */
+export async function show(type: string, data: unknown, image: FetchImage): Promise<Shown> {
+  if (QUIET.has(type)) return "quiet";
+  const payload = obj(obj(data).payload);
+  // 中身は ID だけで、答えたかも分からないので、待っている印は付けない
+  if (type === "peer.activity_added" && payload.kind === "confirm_needed") return { text: "ほかの Muse とのやりとりで、確認が要ることがあります。Muse アプリで見てください" };
+  if (type === "delta.presentation") return (await widget(payload, image)) ?? "raw";
+  if (Array.isArray(payload.widgets) && payload.widgets.length) {
+    const views = await Promise.all(list(payload.widgets).map((w) => widget(w, image)));
+    return views.every((v): v is View => !!v) ? merge(views) : "raw";
+  }
+  // ほかの Muse とのやりとりに付く札。文字の発言に付いているだけなので、文字だけで足りる
+  if (type === "message+action" && obj(payload.metadata).display_tag) return "quiet";
+  return "raw";
+}
+
+// ── 確認（承認） ──────────────────────────────
+
+export interface Approval {
+  id: string;
+  /** 確認が起きたチャット */
+  scope: string;
+  pending: boolean;
+  data: Obj;
+}
+
+/** 承認の知らせの中身。full なら、待っているものがすべて入っている。読めなければ undefined */
+export function approvalsIn(type: string, data: unknown): { full: boolean; items: Approval[] } | undefined {
+  if (!type.startsWith("approval")) return undefined;
+  const p = obj(obj(data).payload);
+  const read = (a: Obj, pending: boolean): Approval[] => (str(a.approval_id) ? [{ id: str(a.approval_id), scope: str(obj(a.scope).session_scope_id), pending, data: a }] : []);
+  if (Array.isArray(p.pending_approvals)) {
+    return { full: true, items: [...list(p.pending_approvals).flatMap((a) => read(a, true)), ...list(p.recent_approvals).flatMap((a) => read(a, false))] };
+  }
+  const one = p.approval ? obj(p.approval) : p;
+  const status = str(one.status);
+  const items = status ? read(one, status === "pending") : [];
+  // 待っているのに何の確認か分からないものは、届いたまま出す
+  return items.length && (!items[0]!.pending || one.display) ? { full: false, items } : undefined;
+}
+
+const titleOf = (d: Obj) => str(d.card_title) || str(d.summary_title) || str(obj(d.permission_question).text) || str(d.display_name) || "内容の分からない確認";
+
+async function details(d: Obj, image: FetchImage): Promise<PluginBlock[]> {
+  const out: PluginBlock[] = [];
+  const about = str(d.action_description);
+  if (about && about !== titleOf(d)) out.push({ type: "text", text: about });
+  const doc = obj(d.request_preview_document);
+  for (const b of list(doc.blocks)) {
+    if (b.type === "fields") out.push({ type: "table", columns: ["項目", "内容"], rows: list(b.rows).map((r) => [str(r.label), str(r.value)]) });
+    else if (b.type === "text") out.push({ type: "text", text: [str(b.label), str(b.text)].filter(Boolean).join("\n") });
+    else if (b.type === "attachments") {
+      for (const i of list(b.items)) {
+        const name = str(i.file_name) || "ファイル";
+        out.push(i.kind === "image" ? picture(await image(pathOf(obj(i.resource).url)), name) : { type: "text", text: `添付：${name}` });
+      }
+    } else out.push({ type: "text", text: "ここに出せない内容があります。Muse アプリで確かめてください", style: "muted" });
+  }
+  if (doc.truncated === true) out.push({ type: "text", text: "内容が途中で切れています。全部は Muse アプリで見てください", style: "muted" });
+  return out;
+}
+
+export async function approvalView(a: Approval, image: FetchImage): Promise<View> {
+  const d = obj(a.data.display);
+  const title = titleOf(d);
+  return {
+    text: `Muse が確認を求めています：${title}`,
+    card: { title, waiting: true, blocks: [...(await details(d, image)), { type: "text", text: "karakuri からは答えられません。Muse アプリで答えてください", style: "muted" }] },
+  };
+}
+
+/** 答えが出た後の形。a がなければ、答えのないまま一覧から消えたもの */
+export function settledView(title: string, a?: Approval): View {
+  const d = obj(a?.data.display);
+  const status = str(a?.data.status);
+  const result = !a
+    ? "もう待っていません（期限切れか、取り消し）"
+    : ({ approved: "許可しました", denied: "断りました", rejected: "断りました", expired: "期限が切れました", cancelled: "取り消されました" }[status] ?? `結果：${str(d.outcome_label) || status || "不明"}`);
+  return { text: `Muse の確認：${title}（${result}）`, card: { title, blocks: [{ type: "text", text: result, style: "muted" }] } };
+}
+
+export const approvalTitle = (a: Approval) => titleOf(obj(a.data.display));

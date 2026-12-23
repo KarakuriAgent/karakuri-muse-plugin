@@ -45,6 +45,8 @@ export interface MuseTransport {
   status(): MuseStatus;
 }
 
+const IMAGE_WAIT_MS = 60_000;
+
 interface Job extends ChatRequest {
   sent: Sent;
   waiting: boolean;
@@ -67,6 +69,7 @@ export interface ConnectionOptions {
 export class MuseConnection implements MuseTransport {
   private child: ChildProcess | undefined;
   private jobs = new Map<number, Job>();
+  private images = new Map<number, (url: string | undefined) => void>();
   private seq = 0;
   private current: MuseStatus = { state: "stopped" };
   private failures = 0;
@@ -134,6 +137,22 @@ export class MuseConnection implements MuseTransport {
     this.write({ op: "watch", chats });
   }
 
+  /** Muse の中の画像を data: の URL で返す。取れなければ undefined */
+  image(path: string): Promise<string | undefined> {
+    if (!this.child || !path) return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      const id = ++this.seq;
+      const end = (url?: string) => {
+        clearTimeout(timer);
+        this.images.delete(id);
+        resolve(url);
+      };
+      const timer = setTimeout(end, IMAGE_WAIT_MS);
+      this.images.set(id, end);
+      this.write({ id, op: "image", path });
+    });
+  }
+
   private write(m: unknown): void {
     this.child?.stdin?.write(`${JSON.stringify(m)}\n`);
   }
@@ -166,7 +185,7 @@ export class MuseConnection implements MuseTransport {
   }
 
   private receive(line: string): void {
-    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; odd?: OddItem[]; live?: OddItem[]; last?: number };
+    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; odd?: OddItem[]; live?: OddItem[]; users?: SpokenBatch["users"]; url?: string; last?: number };
     try {
       m = JSON.parse(line);
     } catch {
@@ -177,7 +196,11 @@ export class MuseConnection implements MuseTransport {
       this.set({ state: m.state, ...(m.muse ? { muse: m.muse } : {}), ...(m.error ? { error: m.error } : {}) });
       return;
     }
-    if (m.event === "spoken" && Array.isArray(m.items)) return this.o.onSpoken?.({ chat: m.chat ?? null, items: m.items, last: m.last ?? 0, odd: Array.isArray(m.odd) ? m.odd : [], live: Array.isArray(m.live) ? m.live : [] });
+    if (m.event === "spoken" && Array.isArray(m.items)) return this.o.onSpoken?.({ chat: m.chat ?? null, items: m.items, last: m.last ?? 0, odd: Array.isArray(m.odd) ? m.odd : [], live: Array.isArray(m.live) ? m.live : [], users: Array.isArray(m.users) ? m.users : [] });
+    if (m.event === "image" && m.id !== undefined) {
+      if (!m.url) this.o.logger.warn("muse image not loaded", { reason: m.error });
+      return this.images.get(m.id)?.(m.url);
+    }
     const job = m.id === undefined ? undefined : this.jobs.get(m.id);
     if (!job) return;
     if (m.event === "waiting") {
@@ -197,6 +220,7 @@ export class MuseConnection implements MuseTransport {
   }
 
   private failAll(why: string): void {
+    for (const end of [...this.images.values()]) end(undefined);
     for (const j of [...this.jobs.values()]) j.reject(new MuseError(j.sent, why));
   }
 

@@ -84,7 +84,7 @@ export function createMuseServer(d: ServerDeps): Server {
         onDelta: (text) => send({ content: text }),
       });
       if (r.rewritten) send({ content: `\n\n---\n\n（Muse が書き直した全文）\n\n${r.text}` });
-      else if (!r.text) send({ content: "（文字のない返事でした。対応していない型なら、届いたデータをこの後にそのまま出します）" });
+      else if (!r.text) send({ content: "（文字のない返事でした。続けて、カードか届いたデータを出します）" });
       send({}, "stop");
       res.write("data: [DONE]\n\n");
     } catch (e) {

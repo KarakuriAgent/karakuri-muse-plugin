@@ -146,6 +146,13 @@ describe("接続", () => {
     expect(onSpoken.mock.calls[0]![0]).toMatchObject({ chat: null, last: 9, items: [{ text: "おはよう" }], odd: [{ type: "card" }] });
   });
 
+  it("画像を取り寄せる。読めなければ undefined", async () => {
+    const c = connect();
+    await until(() => c.status().state === "connected");
+    expect(await c.image("workspace/a.png")).toBe("data:image/png;base64,AA==");
+    expect(await c.image("workspace/none")).toBeUndefined();
+  });
+
   it("落ちたら、届いたかどうかを添えて失敗し、起動し直す", async () => {
     const c = connect();
     await until(() => c.status().state === "connected");
@@ -302,10 +309,12 @@ describe("モデルとしてのサーバー", () => {
     await until(() => c.status().state === "asleep");
     g.onEvent(started("やめる"));
     const ac = new AbortController();
-    await post([wire("やめる")], { signal: ac.signal });
+    // 応答を捨てると、GC のときに接続まで切れて、待っている様子を見られないことがある
+    const r = await post([wire("やめる")], { signal: ac.signal });
     await until(() => c.waiting() === 1);
     ac.abort();
     await until(() => c.waiting() === 0);
+    await expect(r.text()).rejects.toThrow();
   });
 
   it("途中で失敗したら、届いたかどうかを添える。書き直しは全文を足す", async () => {
