@@ -10,8 +10,6 @@
 
 設計は [docs/design.md](docs/design.md) にあります。
 
-> 本物の Muse と話せることは確かめました。karakuri に入れて使い続ける確認は、これからです。
-
 ## 要るもの
 
 - karakuri を動かしている Mac（ペアリングに Bluetooth を使います）と [uv](https://docs.astral.sh/uv/)
