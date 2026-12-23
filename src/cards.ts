@@ -28,6 +28,14 @@ const QUIET = new Set([
 ]);
 const QUIET_ACTIVITY = new Set(["confirm_needed", "connected"]);
 
+/** 中身しだいで、会話に出さなくてよいもの。連携が切れたなど、ほかの中身は届いたまま出す */
+const isQuiet = (type: string, payload: Obj): boolean =>
+  QUIET.has(type) ||
+  (type === "peer.activity_added" && QUIET_ACTIVITY.has(str(payload.kind))) ||
+  // Muse アプリの読み物ができた合図。本文は入っていない
+  (type === "feed.updated" && payload.kind === "edition_published") ||
+  (type === "connectors.updated" && payload.status === "connected");
+
 /** 答え終わった選択肢。answer は、並んでいた中から選んだもの */
 export function closedChoices(choices: string[], answer?: string): PluginCard {
   return { blocks: [{ type: "choices", options: choices, ...(answer ? { answer } : {}), closed: true }] };
@@ -87,9 +95,8 @@ export function merge(views: View[]): View {
 
 /** 承認のほかの型。type は橋が付けた名前 */
 export async function show(type: string, data: unknown, image: FetchImage): Promise<Shown> {
-  if (QUIET.has(type)) return "quiet";
   const payload = obj(obj(data).payload);
-  if (type === "peer.activity_added" && QUIET_ACTIVITY.has(str(payload.kind))) return "quiet";
+  if (isQuiet(type, payload)) return "quiet";
   if (type === "delta.presentation") return (await widget(payload, image)) ?? "raw";
   if (Array.isArray(payload.widgets) && payload.widgets.length) {
     const views = await Promise.all(list(payload.widgets).map((w) => widget(w, image)));

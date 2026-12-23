@@ -173,6 +173,21 @@ it("知らない形の部品と、危ないリンクは、届いたまま出す"
   expect(r.texts()).toEqual([expect.stringMatching(/^対応していない型[^]*"map"[^]*javascript:x/)]);
 });
 
+it("フィードの公開と連携の接続は出さず、連携のほかの状態は届いたまま出す。前に出したものは消す", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  await r.kv.set("upgraded:main", 3);
+  const feed = odd(0, { payload: { kind: "edition_published" } }, "feed.updated");
+  const on = odd(0, { payload: { provider: "threads", status: "connected" } }, "connectors.updated");
+  const off = odd(0, { payload: { provider: "threads", status: "disconnected" } }, "connectors.updated");
+  const raw = (o: typeof feed) => `対応していない型：\`${o.type}\`\n\n\`\`\`json\n${JSON.stringify(o.data, null, 2)}\n\`\`\``;
+  r.old.push({ id: "feed", text: raw(feed), at: "" }, { id: "on", text: [raw(on), raw(on)].join("\n\n"), at: "" }, { id: "off", text: raw(off), at: "" });
+  await r.s.receive({ chat: null, items: [], last: 0, live: [feed, { ...on, id: "on" }, { ...off, id: "off" }] });
+  expect(r.removed).toEqual(["feed", "on"]);
+  expect(r.updated).toEqual([]);
+  expect(r.texts()).toEqual([raw(off)]);
+});
+
 it("選択肢の後に持ち主が何か言ったら、ボタンを外す", async () => {
   const r = rig();
   await r.kv.set("seen:main", 0);
