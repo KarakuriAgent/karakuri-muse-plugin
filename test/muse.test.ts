@@ -260,7 +260,8 @@ describe("モデルとしてのサーバー", () => {
 
   it("モデルの一覧に、足した会話も出す", async () => {
     const { url } = await serve();
-    const r = (await (await fetch(`${url}/models`, { headers: { authorization: `Bearer ${KEY}` } })).json()) as { data: { id: string }[] };
+    const r = (await (await fetch(`${url}/models`, { headers: { authorization: `Bearer ${KEY}` } })).json()) as { data: { id: string; capabilities: unknown }[] };
+    expect(r.data[1]!.capabilities).toEqual({ session_affinity_headers: true });
     expect(r.data.map((m) => m.id)).toEqual(["muse", "muse-a"]);
   });
 

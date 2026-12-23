@@ -105,7 +105,7 @@ export function createMuseServer(d: ServerDeps): Server {
     const path = req.url?.split("?")[0];
     if (req.method === "GET" && path === "/v1/models") {
       res.writeHead(200, { "content-type": "application/json" });
-      return void res.end(JSON.stringify({ object: "list", data: d.chats.list().map((c) => ({ id: c.id, name: c.name, object: "model", owned_by: "muse" })) }));
+      return void res.end(JSON.stringify({ object: "list", data: d.chats.list().map((c) => ({ id: c.id, name: c.name, object: "model", owned_by: "muse", context_length: 200_000, capabilities: { session_affinity_headers: true } })) }));
     }
     if (req.method !== "POST" || path !== "/v1/chat/completions") return refuse(res, 404, "ありません");
     complete(req, res).catch((e) => {

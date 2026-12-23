@@ -55,7 +55,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
           type: "card",
           title: "2. モデルの登録（最初の 1 回）",
           blocks: [
-            muted("設定の「モデル」で、次の値のプロバイダーとモデルを足し、Bot のモデルに選びます。モデル ID は、下の「会話」のものを使います。Bot に道具は割り当てません。"),
+            muted("設定の「モデル」で、次の値のプロバイダーとモデルを足し、Bot のモデルに選びます。モデル ID は、下の「会話」のものを、一覧から選びます。手で入力するときは compat も入れてください。Bot に道具は割り当てません。"),
             {
               type: "table",
               columns: ["項目", "値"],
