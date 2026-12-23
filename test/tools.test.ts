@@ -191,6 +191,7 @@ it("画面で選び、上限や使えない理由が出る", async () => {
   expect(await text()).toContain("Bot ごとの設定が要ります");
   expect(await page.action({ action: "tools-all:Web" }, s.tools)).toEqual({ toast: "オンにしました" });
   expect(await text()).toContain("1 / 2");
+  expect((await page.blocks(s.tools, bots)).at(-1)).toEqual({ type: "toolAccess", tools: ["a"] });
   expect(await text()).toContain("承認を出す Bot が決まっていません");
   await page.action({ action: "approval", values: { mode: "fixed", botId: "m" } }, s.tools);
   expect(await text()).not.toContain("決まっていません");

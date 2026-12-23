@@ -60,7 +60,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
           type: "card",
           title: "2. モデルの登録（最初の 1 回）",
           blocks: [
-            muted("設定の「モデル」で、次の値のプロバイダーとモデルを足し、Bot のモデルに選びます。モデル ID は、下の「会話」のものを、一覧から選びます。手で入力するときは compat も入れてください。プロバイダーの「道具」は「プラグイン「Muse」に任せる」にします。"),
+            muted("設定の「モデル」で、次の値のプロバイダーとモデルを足し、Bot のモデルに選びます。モデル ID は、下の「会話」のものを、一覧から選びます。手で入力するときは compat も入れてください。道具は、下の「道具の権限と承認」で、そのプロバイダーを選ぶとここだけで決められます。"),
             {
               type: "table",
               columns: ["項目", "値"],
@@ -79,7 +79,7 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
           type: "card",
           title: "3. 会話",
           blocks: [
-            muted("モデル 1 つが、Muse のチャット 1 つにつながります。会話を足すと、別のサイドチャットにつながるモデルが増えます。Muse が自分から言ったことは、そのモデルで最後に話した Bot に出ます（設定の「プラグイン」で、その Bot の許可が要ります）。"),
+            muted("モデル 1 つが、Muse のチャット 1 つにつながります。会話を足すと、別のサイドチャットにつながるモデルが増えます。Muse が自分から言ったことは、そのモデルで最後に話した Bot に出ます（下の「使ってよい Bot」で、その Bot の許可が要ります）。"),
             ...chats.flatMap((c): UiBlock[] => [
               { type: "list", items: [{ title: c.name, subtitle: `モデル ID：${c.id}\n${c.botId ? `届け先：${botName(c.botId)}` : "まだ話していません"}` }] },
               ...(c.chat ? [{ type: "buttons" as const, buttons: [{ label: "外す", action: REMOVE + c.id, confirm: `「${c.name}」を外しますか？ Muse 側の会話は残りますが、karakuri からはつなげなくなります` }] }] : []),

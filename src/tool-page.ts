@@ -28,10 +28,10 @@ export class ToolPage {
         type: "card",
         title: "4. Muse に使わせる道具（任意）",
         blocks: [
-          muted("選んだ karakuri の道具を、Muse が呼べるようにします。どの会話の Muse からも呼べ、結果は Meta に渡ります。最初は、どの道具も呼ばれるたびに承認が要ります。許可や自動判定は、設定の「プラグイン」の Muse で決めます。"),
+          muted("選んだ karakuri の道具を、Muse が呼べるようにします。どの会話の Muse からも呼べ、結果は Meta に渡ります。最初は、どの道具も呼ばれるたびに承認が要ります。許可や自動判定は、下の「道具の権限と承認」で決めます。"),
           { type: "stats", items: [{ label: "使う道具", value: `${on} 個` }, ...(size ? [{ label: "登録サイズ", value: `${kb(size.bytes)} / ${kb(size.limit)} KB` }] : [])] },
           ...(problem ? [{ type: "text" as const, text: problem }] : []),
-          ...(on && (!fixed || !fixed.allowed) ? [{ type: "text" as const, text: fixed ? `承認を出す Bot「${fixed.name}」が許可されていません。設定の「プラグイン」の Muse で、使ってよい Bot に足してください` : "承認を出す Bot が決まっていません。決めるまで、承認が要る道具は動かないことがあります" }] : []),
+          ...(on && (!fixed || !fixed.allowed) ? [{ type: "text" as const, text: fixed ? `承認を出す Bot「${fixed.name}」が許可されていません。下の「使ってよい Bot」に足してください` : "承認を出す Bot が決まっていません。決めるまで、承認が要る道具は動かないことがあります" }] : []),
           ...(gone.length ? [muted(`今は見つからない道具：${gone.join("、")}`), { type: "buttons" as const, buttons: [{ label: "見つからないものを外す", action: "tools-gone" }] }] : []),
           ...this.groups(groups),
           {
@@ -46,6 +46,8 @@ export class ToolPage {
           },
         ],
       },
+      // 本体が描く。ここで決めたことは karakuri が持ち、このプラグインからは変えられない
+      { type: "toolAccess", tools: list.filter((t) => t.on).map((t) => t.name) },
     ];
   }
 
