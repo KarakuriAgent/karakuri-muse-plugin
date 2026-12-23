@@ -30,6 +30,8 @@ const QUOTE_KEY = "unanswered";
 export interface SpokenDeps {
   kv: PluginKv;
   logger: Logger;
+  /** karakuri からもメインチャットで話すか。それなら、メインチャットの発言は添えなくても通じる */
+  mainChat?(): boolean;
   /** 出す先の Bot。空なら出さない */
   botId(): string;
   post(input: PluginPostInput): Promise<PluginPostResult>;
@@ -107,7 +109,7 @@ export class Spoken {
         return this.fail(REASON[r.reason], r.reason);
       }
       await this.d.kv.set(key, i.seq);
-      if (b.chat === null) await this.remember(text);
+      if (b.chat === null && !this.d.mainChat?.()) await this.remember(text);
     }
     if (b.last > seen) await this.d.kv.set(key, b.last);
     if (this.problem) {

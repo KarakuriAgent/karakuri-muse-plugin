@@ -61,6 +61,7 @@ export class MuseApp {
     this.spoken = new Spoken({
       kv: this.d.kv,
       logger: this.d.logger,
+      mainChat: () => this.config.mainChat,
       botId: () => this.config.postTo,
       post: (i) => bots.post(i),
       retry: () => void this.watch(),
@@ -108,6 +109,7 @@ export class MuseApp {
     const old = this.config;
     await this.d.kv.set("config", config);
     this.config = config;
+    if (old.mainChat !== config.mainChat) await this.spoken?.quoted();
     if (old.postTo !== config.postTo) await this.spoken?.forget();
     // コマンドを変えただけなら、つなぎ直さない（待っている発言を落とさないため）
     if (old.port === config.port && old.uv === config.uv && old.network === config.network && !old.postTo === !config.postTo) return this.watch();
@@ -176,6 +178,7 @@ export class MuseApp {
           await this.watch();
         },
       },
+      mainChat: () => this.config.mainChat,
       quote: async (sessionId) => {
         if (!this.spoken || !this.config.postTo || this.owners.get(sessionId) !== this.config.postTo) return undefined;
         const text = await this.spoken.quote();

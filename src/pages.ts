@@ -93,6 +93,12 @@ export function settingsPage(app: () => MuseApp | undefined): PluginPageHandler 
               hint: "送りたい発言があるのに Muse が休んでいるとき、1 回だけ実行します。必要に応じて、通知を送るなどの処理に使えます",
             },
             {
+              name: "mainChat",
+              label: "Muse のメインチャットで話す",
+              type: "boolean",
+              hint: "オンにすると、Muse アプリと同じ会話の続きになります。会話を最初からにしても Muse 側は続きのままで、アプリであなたが送った文は karakuri には出ません。オフなら、Bot ごとに別のサイドチャットで話します",
+            },
+            {
               name: "postTo",
               label: "Muse が自分から言ったことを出す Bot",
               type: "select",

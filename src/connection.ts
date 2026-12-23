@@ -27,8 +27,8 @@ export class MuseError extends Error {
 }
 
 export interface ChatRequest {
-  /** サイドチャットの UUID */
-  chat: string;
+  /** サイドチャットの UUID。null ならメインチャット */
+  chat: string | null;
   text: string;
   /** Muse が起きるのを待つ長さ（秒） */
   holdSeconds: number;

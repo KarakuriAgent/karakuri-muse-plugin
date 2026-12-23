@@ -22,6 +22,8 @@ export interface ServerDeps {
   gate: OwnerGate;
   muse: MuseTransport;
   chats: ChatMap;
+  /** true なら、会話を分けずにメインチャットで話す */
+  mainChat?(): boolean;
   /** 発言の前に添える文。Muse が受け付けたら used を呼ぶ */
   quote?(sessionId: string): Promise<{ text: string; used(): void } | undefined>;
   logger: Logger;
@@ -66,8 +68,8 @@ export function createMuseServer(d: ServerDeps): Server {
     if (ac.signal.aborted) return;
     if (!claim) return refuse(res, 400, "Muse に送るのは、持ち主本人の新しい発言だけです（記憶の更新・要約・予定・ほかの Bot からの依頼は送りません）");
 
-    let chat = claim.first ? undefined : await d.chats.get(sessionId);
-    if (!chat) await d.chats.set(sessionId, (chat = randomUUID()));
+    let chat: string | null | undefined = d.mainChat?.() ? null : claim.first ? undefined : await d.chats.get(sessionId);
+    if (chat === undefined) await d.chats.set(sessionId, (chat = randomUUID()));
 
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
     const id = `chatcmpl-${randomUUID()}`;

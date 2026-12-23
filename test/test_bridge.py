@@ -101,3 +101,45 @@ async def commands() -> None:
 
 asyncio.run(commands())
 print("commands ok")
+
+
+async def main_chat() -> None:
+    """メインチャットに送り、自分の発言への返事だけを受け取る"""
+    import bridge as B
+
+    sent, events = [], asyncio.Queue()
+
+    def event(name, mid, **payload):
+        return {"type": "event", "event": name, "payload": {"session_id": "MAIN", "message_id": mid, **payload}}
+
+    class Session:
+        async def subscribe_chat(self, chat, *, opened):
+            assert chat is None
+            opened.set()
+            while True:
+                yield await events.get()
+
+        async def send_chat(self, text, chat):
+            sent.append((text, chat))
+            for e in [
+                event("message.user", "app", content="アプリから"), event("message.assistant", "r0", content="アプリへの返事"),
+                event("message.user", "u1", content=text), event("message.assistant", "r1", content="返事です"),
+                event("message.user", "app2", content="またアプリから"), event("message.assistant", "r2", content="別の返事"),
+            ]:
+                events.put_nowait(e)
+            return {"ok": True, "status": 200, "response": {"result": {"message_id": "u1", "session_id": "MAIN"}}}
+
+    out = []
+    b = B.Bridge.__new__(B.Bridge)
+    b.attach(out.append)
+    session = Session()
+    b._routable = lambda: session
+    b.handle({"id": 1, "op": "chat", "session": None, "text": "やあ"})
+    await asyncio.wait_for(asyncio.gather(*b.jobs.values()), 20)
+    assert sent == [("やあ", None)] and out[-1] == {"id": 1, "event": "done", "text": "返事です", "rewritten": False}, out
+    b.handle({"id": 2, "op": "chat", "text": "行き先なし"})
+    assert out[-1]["sent"] == "no", out[-1]
+
+
+asyncio.run(main_chat())
+print("main ok")

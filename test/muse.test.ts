@@ -210,11 +210,11 @@ describe("休んでいるときのコマンド", () => {
   });
 });
 
-async function serve(env: Record<string, string> = {}) {
+async function serve(env: Record<string, string> = {}, main = false) {
   const g = gate();
   const c = connect(env);
   const map = new Map<string, string>();
-  const server = createMuseServer({ key: KEY, gate: g, muse: c, logger: silent, heartbeatMs: 20, chats: { get: async (k) => map.get(k), set: async (k, v) => void map.set(k, v) } });
+  const server = createMuseServer({ mainChat: () => main, key: KEY, gate: g, muse: c, logger: silent, heartbeatMs: 20, chats: { get: async (k) => map.get(k), set: async (k, v) => void map.set(k, v) } });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   cleanup.push(() => (server.closeAllConnections(), server.close()));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
@@ -227,6 +227,16 @@ async function serve(env: Record<string, string> = {}) {
     });
   return { g, c, map, url, post };
 }
+
+it("メインチャットで話すときは、サイドチャットを作らない", async () => {
+  const { g, c, map, post } = await serve({}, true);
+  await until(() => c.status().state === "connected");
+  const spy = vi.spyOn(c, "chat");
+  g.onEvent(started("やあ"));
+  expect(await (await post([wire("やあ")])).text()).toContain("[DONE]");
+  expect(spy.mock.calls[0]![0].chat).toBeNull();
+  expect(map.size).toBe(0);
+});
 
 it("Muse が呼んだコマンドに、処理が終わってから答える", async () => {
   const c = new MuseConnection({

@@ -18,13 +18,15 @@ export interface Config extends NetworkConfig {
   port: number;
   /** uv の場所。空なら探す */
   uv: string;
+  /** サイドチャットではなく、Muse のメインチャットで話す */
+  mainChat: boolean;
   /** Muse が休んでいるときに実行するコマンド。空なら何もしない */
   sleepCommand: string;
   /** Muse が自分から言ったことを出す Bot の ID。空なら出さない */
   postTo: string;
 }
 
-export const DEFAULTS: Config = { port: 18917, uv: "", sleepCommand: "", postTo: "", network: false, senderName: "", fromSchedule: false, fromEvents: false, fromChannels: false, fromBots: false };
+export const DEFAULTS: Config = { port: 18917, uv: "", mainChat: false, sleepCommand: "", postTo: "", network: false, senderName: "", fromSchedule: false, fromEvents: false, fromChannels: false, fromBots: false };
 
 /** 裏で動くサーバーの PATH には、Homebrew などの場所が入っていないことがある */
 export function findUv(set: string): string {
@@ -46,5 +48,5 @@ export function parseConfig(v: Record<string, unknown>): Config | string {
   const senderName = text("senderName").replace(/\s+/g, " ");
   if (senderName.length > 40) return "名乗る名前は 40 字までにしてください";
   const on = (k: string) => v[k] === true;
-  return { port, uv, sleepCommand, postTo: text("postTo").slice(0, 200), network: on("network"), senderName, fromSchedule: on("fromSchedule"), fromEvents: on("fromEvents"), fromChannels: on("fromChannels"), fromBots: on("fromBots") };
+  return { port, uv, mainChat: on("mainChat"), sleepCommand, postTo: text("postTo").slice(0, 200), network: on("network"), senderName, fromSchedule: on("fromSchedule"), fromEvents: on("fromEvents"), fromChannels: on("fromChannels"), fromBots: on("fromBots") };
 }

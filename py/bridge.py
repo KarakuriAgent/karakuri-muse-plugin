@@ -6,7 +6,7 @@
 # ///
 """Muse との接続を持ち、標準入出力（1 行 1 JSON）で中継する子プロセス。
 
-  → {"id":1,"op":"chat","session":"<uuid>","text":"…","hold_s":900}   hold_s はつながるのを待つ長さ（省くと 0）
+  → {"id":1,"op":"chat","session":"<uuid>","text":"…","hold_s":900}   session が null ならメインチャット。hold_s はつながるのを待つ長さ（省くと 0）
   → {"id":1,"op":"cancel"}                      待つのをやめる（Muse の作業は止まらない）
   ← {"id":1,"event":"waiting"}                  Muse が起きるのを待っている（まだ送っていない）
   ← {"id":1,"event":"sending"}                  送り始める。これより前に落ちたら、送っていない
@@ -92,7 +92,7 @@ class ChatError(Exception):
         self.sent = sent
 
 
-async def chat(session, chat_id: str, text: str, on_ack, on_delta) -> dict:
+async def chat(session, chat_id: str | None, text: str, on_ack, on_delta) -> dict:
     """1 通送り、返事を届いた分から on_delta に渡す。送り直しはしない"""
     reader = _ReplyReader(MuseTurn(chat_id))
     opened = asyncio.Event()
@@ -106,7 +106,7 @@ async def chat(session, chat_id: str, text: str, on_ack, on_delta) -> dict:
         fresh = False
         if not opened.is_set():
             failure = follower.exception() if follower.done() and not follower.cancelled() else None
-            if not (isinstance(failure, HttpStreamError) and failure.status == 404):
+            if not (chat_id and isinstance(failure, HttpStreamError) and failure.status == 404):
                 raise ChatError("no", f"返事を受け取る準備ができませんでした（{_stream_problem(follower) if follower.done() else '時間切れ'}）")
             fresh = True  # Muse がまだ知らないサイドチャット。送るとできる
         sending = asyncio.ensure_future(session.send_chat(text, chat_id))
@@ -197,7 +197,7 @@ class Bridge(Service):
         self.loop = asyncio.get_running_loop()
         allowed = os.environ.get("MUSE_COMMANDS", "").split(",")
         self.commands = {k: v for k, v in COMMANDS.items() if k in allowed}
-        self.locks: dict[str, asyncio.Lock] = {}
+        self.locks: dict[str | None, asyncio.Lock] = {}
 
     def describe(self) -> DeviceDescription:
         # SDK が標準で持つシェルの実行とファイルの読み書きは登録しない
@@ -252,7 +252,7 @@ class Bridge(Service):
             if rid in self.jobs:
                 self.jobs[rid].cancel()
             return
-        ok = (op == "chat" and rid is not None and rid not in self.jobs and isinstance(m.get("session"), str)
+        ok = (op == "chat" and rid is not None and rid not in self.jobs and "session" in m and (m["session"] is None or (isinstance(m["session"], str) and m["session"]))
               and isinstance(m.get("text"), str) and m["text"].strip() and len(m["text"]) <= MAX_TEXT
               and type(m.get("hold_s", 0)) in (int, float) and 0 <= m.get("hold_s", 0) <= MAX_HOLD_S)
         if not ok:
@@ -319,7 +319,7 @@ class Bridge(Service):
         if last or not events:
             self.emit({"event": "spoken", "chat": chat_id, "items": items, "last": last})
 
-    async def _chat(self, rid, chat_id: str, text: str, hold_s: float) -> None:
+    async def _chat(self, rid, chat_id: str | None, text: str, hold_s: float) -> None:
         until = time.monotonic() + hold_s
         acked = started = False
 
