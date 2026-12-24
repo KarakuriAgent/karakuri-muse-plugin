@@ -6,6 +6,8 @@ export interface View {
   text: string;
   card?: PluginCard;
   choices?: string[];
+  /** 発言ではなく、システムのお知らせとして出す。どのチャットにも同じものが届くので、メインチャットの Bot にだけ出す */
+  notice?: true;
 }
 /** quiet は会話に出さないもの、raw は知らないもの（届いたまま出す） */
 export type Shown = View | "quiet" | "raw";
@@ -26,15 +28,31 @@ const QUIET = new Set([
   // 確認が起きた・済んだという知らせ。中身は approvals.snapshot で届き、そちらをカードにする
   "agent.status:needs_approval", "task.status:background_pending_user_confirmation", "task.status:user_confirmed",
 ]);
-const QUIET_ACTIVITY = new Set(["confirm_needed", "connected"]);
+const MAX_NOTICE = 2_000;
 
-/** 中身しだいで、会話に出さなくてよいもの。連携が切れたなど、ほかの中身は届いたまま出す */
+/** 会話に出さなくてよいもの */
 const isQuiet = (type: string, payload: Obj): boolean =>
   QUIET.has(type) ||
-  (type === "peer.activity_added" && QUIET_ACTIVITY.has(str(payload.kind))) ||
+  // 確認が要るという知らせ。確認そのものはカードで出る
+  (type === "peer.activity_added" && payload.kind === "confirm_needed");
+
+/** 知っておけば足りる出来事。失敗や切断など、ほかの中身は届いたまま出す */
+function noticeOf(type: string, payload: Obj): string | undefined {
+  if (type === "goal.updated") {
+    const goal = obj(payload.goal);
+    const [title, summary] = [str(goal.title), str(goal.summary)];
+    if (goal.status === "active" && title) return `${str(goal.emoji) || "🎯"} 目標の更新「${title}」${summary ? `\n${summary}` : ""}`.slice(0, MAX_NOTICE);
+  }
+  if (type === "tasks.updated" && payload.kind === "runs" && str(payload.job_id)) {
+    if (payload.status === "running") return `⏱ 定期の作業を始めました：${str(payload.job_id)}`;
+    if (payload.status === "succeeded") return `⏱ 定期の作業が終わりました：${str(payload.job_id)}`;
+  }
   // Muse アプリの読み物ができた合図。本文は入っていない
-  (type === "feed.updated" && payload.kind === "edition_published") ||
-  (type === "connectors.updated" && payload.status === "connected");
+  if (type === "feed.updated" && payload.kind === "edition_published") return `📰 Muse アプリのフィードが新しくなりました${str(payload.local_date) ? `（${str(payload.local_date)}）` : ""}`;
+  if (type === "connectors.updated" && payload.status === "connected") return `🔌 ${str(payload.provider) || "サービス"} と連携しました`;
+  if (type === "peer.activity_added" && payload.kind === "connected") return "🤝 ほかの Muse とつながりました";
+  return undefined;
+}
 
 /** 答え終わった選択肢。answer は、並んでいた中から選んだもの */
 export function closedChoices(choices: string[], answer?: string): PluginCard {
@@ -90,6 +108,7 @@ export function merge(views: View[]): View {
     text: views.map((v) => v.text).filter(Boolean).join("\n\n"),
     ...(cards.length ? { card: { ...(cards[0]!.title ? { title: cards[0]!.title } : {}), blocks: cards.flatMap((c) => c.blocks), ...(cards.some((c) => c.waiting) ? { waiting: true } : {}) } } : {}),
     ...(choices.length ? { choices } : {}),
+    ...(views.length && views.every((v) => v.notice) ? { notice: true as const } : {}),
   };
 }
 
@@ -97,6 +116,8 @@ export function merge(views: View[]): View {
 export async function show(type: string, data: unknown, image: FetchImage): Promise<Shown> {
   const payload = obj(obj(data).payload);
   if (isQuiet(type, payload)) return "quiet";
+  const notice = noticeOf(type, payload);
+  if (notice) return { text: notice, notice: true };
   if (type === "delta.presentation") return (await widget(payload, image)) ?? "raw";
   if (Array.isArray(payload.widgets) && payload.widgets.length) {
     const views = await Promise.all(list(payload.widgets).map((w) => widget(w, image)));

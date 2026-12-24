@@ -198,7 +198,8 @@ SDK の状態は `~/.karakuri/plugin-data/muse/gadget/` に、本人だけが読
 | 同じく `image` | SDK の説明書にある `GET /fs/raw/<path>` で橋が読み（`/media/raw/` は機器には 403）、`data:` の URL で出す。`workspace/` の下だけを読み、型は中身の先頭で見分ける。1.45 MB まで |
 | 同じく `external_link` | リンクの文字 |
 | `approvals.snapshot`（受信だけ。つなぐたびに、最近の分も含めて届く） | `pending_approvals` を 1 件ずつカードにする。`recent_approvals` に移ったら結果に書き換え、どちらにもなければ「もう待っていません」にする |
-| `display_tag` だけが付いた発言、`model_lock.updated`、`service.notice`、`peer.contact_updated`、`peer.grant_updated`、`peer.activity_added`（`confirm_needed` と `connected`）、`feed.updated`（`edition_published`）、`connectors.updated`（`connected`）、`sessions.updated`、`chat.seen`、`node.connected`・`node.disconnected`、`task.status` の `pending_init`・`user_confirmed`・`background_pending_user_confirmation`、`agent.status` の `needs_approval` | 会話には出さず、数えるだけ |
+| `goal.updated`（目標が `active`）、`tasks.updated`（`runs` の `running` と `succeeded`）、`feed.updated`（`edition_published`）、`connectors.updated`（`connected`）、`peer.activity_added`（`connected`） | 1〜2 行の**お知らせ**（`rt.bots.post` の `notice`）。新着と通知の対象にしない。どのチャットの受信にも同じものが来るので、メインチャットの Bot に 1 度だけ出す（いなければ、届いたチャットの Bot）。失敗や切断など、ほかの状態は JSON のまま出す |
+| `display_tag` だけが付いた発言、`model_lock.updated`、`service.notice`、`peer.contact_updated`、`peer.grant_updated`、`peer.activity_added`（`confirm_needed`）、`sessions.updated`、`chat.seen`、`node.connected`・`node.disconnected`、`task.status` の `pending_init`・`user_confirmed`・`background_pending_user_confirmation`、`agent.status` の `needs_approval` | 会話には出さず、数えるだけ |
 | それ以外 | **届いたデータを JSON のまま出す。** 黙って落とすと、うまくいっていないことに気づけないため |
 
 - 発言に文字もあれば、カードはその発言に付ける

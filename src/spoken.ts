@@ -39,7 +39,7 @@ const rawSeenKey = (chat: string | null) => `raw:${chat ?? "main"}`;
 const choicesKey = (chat: string | null) => `choices:${chat ?? "main"}`;
 const upgradedKey = (chat: string | null) => `upgraded:${chat ?? "main"}`;
 /** 見直しの版。対応する型を増やして、もう一度見直したいときに上げる */
-const UPGRADE = 4;
+const UPGRADE = 5;
 /** 0.4.0 が出していた文。今は確認のカードで足りる */
 const OLD_NOTE = "ほかの Muse とのやりとりで、確認が要ることがあります。Muse アプリで見てください";
 const APPROVALS = "approvals";
@@ -136,6 +136,10 @@ export class Spoken {
         continue;
       }
       const view = await show(o.type, o.data, this.d.image);
+      if (typeof view === "object" && view.notice) {
+        await this.notice(b.chat, { ...view, id: `notice:${o.id}` });
+        continue;
+      }
       if (view === "quiet" || !botId) continue;
       if (view === "raw") this.live.push({ chat: b.chat, text: rawText(o) });
       else cards.push({ ...view, seq: 0, id: `live:${b.chat ?? "main"}:${o.id}` });
@@ -162,9 +166,16 @@ export class Spoken {
     await this.flushLive();
   }
 
+  /** どのチャットの受信にも同じものが来るので、1 度だけ出す。出せなくても、発言は止めない */
+  private async notice(chat: string | null, v: View & { id: string }): Promise<void> {
+    const botId = this.d.botId(null) ?? this.d.botId(chat);
+    if (!botId) return;
+    await this.post(botId, v).catch((e) => this.d.logger.warn("muse notice not shown", { reason: e instanceof Refused ? e.reason : String(e) }));
+  }
+
   /** 出せたら、メッセージの ID を返す。もう出してあれば undefined */
   private async post(botId: string, v: View & { id: string }): Promise<string | undefined> {
-    const r: PluginPostResult = await this.d.bots.post({ botId, sourceName: "Muse", text: v.text, dedupeKey: v.id, ...(v.card ? { card: v.card } : {}) });
+    const r: PluginPostResult = await this.d.bots.post({ botId, sourceName: "Muse", text: v.text, dedupeKey: v.id, ...(v.card ? { card: v.card } : {}), ...(v.notice ? { notice: true as const } : {}) });
     if (r.accepted) return r.messageId;
     if (r.reason !== "duplicate") throw new Refused(r.reason);
     return undefined;
@@ -298,6 +309,11 @@ export class Spoken {
         if (approvalsIn(type, data)?.full) continue; // 今の分は、つないだときにまた届く
         const v = await show(type, data, this.d.image);
         if (v === "quiet") continue;
+        if (v !== "raw" && v.notice) {
+          // メインチャットの Bot の会話にも同じものがある
+          if ((this.d.botId(null) ?? botId) === botId) views.push(v);
+          continue;
+        }
         if (v === "raw") {
           views.push({ text: whole });
           continue;
@@ -318,8 +334,8 @@ export class Spoken {
         await this.d.bots.remove(botId, m.id);
         continue;
       }
-      const { text, card } = merge(views);
-      if (text !== m.text) await this.d.bots.update({ botId, messageId: m.id, text, card: card ?? null });
+      const { text, card, notice } = merge(views);
+      if (text !== m.text) await this.d.bots.update({ botId, messageId: m.id, text, card: card ?? null, ...(notice ? { notice } : {}) });
     }
     await this.d.kv.set(upgradedKey(chat), UPGRADE);
     return true;

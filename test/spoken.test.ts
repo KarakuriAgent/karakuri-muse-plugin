@@ -173,7 +173,7 @@ it("知らない形の部品と、危ないリンクは、届いたまま出す"
   expect(r.texts()).toEqual([expect.stringMatching(/^対応していない型[^]*"map"[^]*javascript:x/)]);
 });
 
-it("フィードの公開と連携の接続は出さず、連携のほかの状態は届いたまま出す。前に出したものは消す", async () => {
+it("知っておけば足りる出来事は、メインの Bot にお知らせで出し、ほかの状態は届いたまま出す。前に出したものは直す", async () => {
   const r = rig();
   await r.kv.set("seen:main", 0);
   await r.kv.set("upgraded:main", 3);
@@ -183,9 +183,34 @@ it("フィードの公開と連携の接続は出さず、連携のほかの状�
   const raw = (o: typeof feed) => `対応していない型：\`${o.type}\`\n\n\`\`\`json\n${JSON.stringify(o.data, null, 2)}\n\`\`\``;
   r.old.push({ id: "feed", text: raw(feed), at: "" }, { id: "on", text: [raw(on), raw(on)].join("\n\n"), at: "" }, { id: "off", text: raw(off), at: "" });
   await r.s.receive({ chat: null, items: [], last: 0, live: [feed, { ...on, id: "on" }, { ...off, id: "off" }] });
+  const feedText = "📰 Muse アプリのフィードが新しくなりました";
+  const onText = "🔌 threads と連携しました";
+  expect(r.removed).toEqual([]);
+  expect(r.updated).toEqual([
+    { botId: "muse", messageId: "feed", text: feedText, card: null, notice: true },
+    { botId: "muse", messageId: "on", text: `${onText}\n\n${onText}`, card: null, notice: true },
+  ]);
+  expect(r.posted.map((p) => [p.text, p.notice])).toEqual([[feedText, true], [onText, true], [raw(off), undefined]]);
+
+  // ほかのチャットに届いた同じものは、メインの Bot に同じキーで渡す（本体が 2 度目を断る）。前に出した分は消す
+  await r.kv.set("seen:side", 0);
+  await r.s.receive({ chat: "side", items: [], last: 0, live: [feed] });
+  expect(r.posted.at(-1)).toMatchObject({ botId: "muse", dedupeKey: r.posted[0]!.dedupeKey });
   expect(r.removed).toEqual(["feed", "on"]);
-  expect(r.updated).toEqual([]);
-  expect(r.texts()).toEqual([raw(off)]);
+});
+
+it("目標の更新と定期の作業は短いお知らせにし、失敗や終わった目標は届いたまま出す。出せなくても発言は止めない", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  const goal = (status: string) => odd(0, { payload: { goal: { emoji: "🎯", title: "成長戦略", summary: "再生 15 回", status }, updates: [{ title: "前の記録" }] } }, "goal.updated");
+  const task = (status: string) => odd(0, { payload: { job_id: "朝の確認", kind: "runs", status } }, "tasks.updated");
+  const live = [goal("active"), task("running"), task("succeeded"), task("failed"), goal("completed")].map((o, n) => ({ ...o, id: `n${n}` }));
+  await r.s.receive({ chat: null, items: [], last: 0, live });
+  expect(r.posted.filter((p) => p.notice).map((p) => p.text)).toEqual(["🎯 目標の更新「成長戦略」\n再生 15 回", "⏱ 定期の作業を始めました：朝の確認", "⏱ 定期の作業が終わりました：朝の確認"]);
+  expect(r.posted.filter((p) => !p.notice).map((p) => p.text)).toEqual([expect.stringMatching(/"failed"[^]*"completed"/)]);
+  r.answer({ accepted: false, reason: "rate_limited" });
+  await r.s.receive({ chat: null, items: [], last: 0, live: [goal("active")] });
+  expect(r.s.problem()).toBeUndefined();
 });
 
 it("選択肢の後に持ち主が何か言ったら、ボタンを外す", async () => {
