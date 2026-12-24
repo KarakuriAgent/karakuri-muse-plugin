@@ -187,10 +187,10 @@ it("動画は保存ボタンで出し、大きすぎるものは取り寄せず�
   await r.kv.set("seen:main", 0);
   await r.kv.set("upgraded:main", 6);
   const video = (seq: number, name: string, byte_len: number) => widget(seq, "video", { videos: [{ label: name, mime: "video/mp4", byte_len, path: `sandbox://workspace/${name}.mp4` }] });
-  const big = video(1, "全員集合", 23_444_484);
+  const big = video(1, "全員集合", 400 * 1024 * 1024);
   r.old.push({ id: "old", text: `対応していない型：\`${big.type}\`\n\n\`\`\`json\n${JSON.stringify(big.data, null, 2)}\n\`\`\``, at: "" });
-  await r.s.receive({ chat: null, items: [], last: 2, odd: [video(2, "短い", 1_000)] });
-  expect(r.updated).toEqual([{ botId: "muse", messageId: "old", text: "動画：全員集合", card: { blocks: [{ type: "text", text: expect.stringContaining("23 MB"), style: "muted" }] } }]);
+  await r.s.receive({ chat: null, items: [], last: 2, odd: [video(2, "短い", 23_444_484)] });
+  expect(r.updated).toEqual([{ botId: "muse", messageId: "old", text: "動画：全員集合", card: { blocks: [{ type: "text", text: expect.stringContaining("400 MB"), style: "muted" }] } }]);
   expect(r.posted.map((p) => [p.text, p.card?.blocks])).toEqual([["動画：短い", [{ type: "file", name: "短い.mp4", mimeType: "video/mp4", data: "b64:workspace/短い.mp4" }]]]);
 });
 

@@ -31,8 +31,8 @@ const QUIET = new Set([
   "agent.status:needs_approval", "task.status:pending_user_confirmation", "task.status:background_pending_user_confirmation", "task.status:user_confirmed",
 ]);
 const MAX_NOTICE = 2_000;
-/** 本体のカードに付けられるファイルの大きさ。橋の MAX_FILE と同じ */
-const MAX_FILE = 10 * 1024 * 1024;
+/** これより大きいと、base64 が Node の文字列の限界（約 512 MB）を超えて落ちる。橋の MAX_FILE と同じ */
+const MAX_FILE = 350 * 1024 * 1024;
 
 /** 会話に出さなくてよいもの */
 const isQuiet = (type: string, payload: Obj): boolean =>

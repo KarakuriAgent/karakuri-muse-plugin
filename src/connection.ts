@@ -49,6 +49,8 @@ export interface MuseTransport {
 }
 
 const IMAGE_WAIT_MS = 60_000;
+/** 動画は大きい。途中で止まったものは、橋が先に見切る */
+const FILE_WAIT_MS = 10 * 60_000;
 const MEASURE_WAIT_MS = 15_000;
 /** 登録の上限（256 KB）より十分大きいものは、送らずに断る */
 const MAX_COMMANDS_LINE = 512 * 1024;
@@ -169,7 +171,7 @@ export class MuseConnection implements MuseTransport, ToolLink {
         this.images.delete(id);
         resolve(url);
       };
-      const timer = setTimeout(end, IMAGE_WAIT_MS);
+      const timer = setTimeout(end, op === "file" ? FILE_WAIT_MS : IMAGE_WAIT_MS);
       this.images.set(id, end);
       this.write({ id, op, path });
     });

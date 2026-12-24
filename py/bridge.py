@@ -79,7 +79,8 @@ COMMAND_WAIT_S = 90
 FIRST_COMMANDS_S = 5
 MAX_IMAGE = 1_450_000  # karakuri のカードに入る大きさ（base64 で 200 万文字）
 MAX_LINE = 4 * 1024 * 1024  # 標準入力の 1 行。合わせて 2 MiB の画像が base64 で入る大きさ
-MAX_FILE = 10 * 1024 * 1024  # karakuri のカードに付けられる大きさ
+MAX_FILE = 350 * 1024 * 1024  # これを超えると、base64 の 1 行が親（Node）の文字列の限界を超えて、サーバーごと落ちる
+READ_IDLE_S = 60  # ファイルの続きが、これだけ来なければ止まったとみなす
 
 
 class ChatError(Exception):
@@ -594,13 +595,14 @@ class Bridge(Service):
     @staticmethod
     async def _read(session, path: str, limit: int) -> tuple[int, bytes]:
         async with session.stream_http("GET", path, headers=[Header("Accept", "*/*")], max_buffer_bytes=limit) as stream:
-            data = b""
+            data = bytearray()
             if stream.status == 200:
-                async for chunk in stream:
+                chunks = aiter(stream)
+                while (chunk := await asyncio.wait_for(anext(chunks, None), READ_IDLE_S)) is not None:
                     data += chunk
                     if len(data) > limit:
                         raise ValueError("too large")
-            return stream.status, data
+            return stream.status, bytes(data)
 
     async def _fetch(self, rid, op: str, path) -> None:
         """Muse の VM の中の画像かファイルを読む。読むだけで、何も変えない"""
