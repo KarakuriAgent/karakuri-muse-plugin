@@ -6,7 +6,7 @@
 # ///
 """Muse との接続を持ち、標準入出力（1 行 1 JSON）で中継する子プロセス。
 
-  → {"id":1,"op":"chat","session":"<uuid>","text":"…","image":{"mime_type":"image/jpeg","data_base64":"…"},"hold_s":900}   image は省ける（2 MiB まで）。session が null ならメインチャット。hold_s はつながるのを待つ長さ（省くと 0）
+  → {"id":1,"op":"chat","session":"<uuid>","text":"…","images":[{"mime_type":"image/jpeg","data_base64":"…"}],"hold_s":900}   images は省ける（合わせて 2 MiB まで）。session が null ならメインチャット。hold_s はつながるのを待つ長さ（省くと 0）
   → {"id":1,"op":"cancel"}                      待つのをやめる（Muse の作業は止まらない）
   ← {"id":1,"event":"waiting"}                  Muse が起きるのを待っている（まだ送っていない）
   ← {"id":1,"event":"sending"}                  送り始める。これより前に落ちたら、送っていない
@@ -78,7 +78,7 @@ MAX_WATCH = 8
 COMMAND_WAIT_S = 90
 FIRST_COMMANDS_S = 5
 MAX_IMAGE = 1_450_000  # karakuri のカードに入る大きさ（base64 で 200 万文字）
-MAX_LINE = 4 * 1024 * 1024  # 標準入力の 1 行。2 MiB の画像が base64 で入る大きさ
+MAX_LINE = 4 * 1024 * 1024  # 標準入力の 1 行。合わせて 2 MiB の画像が base64 で入る大きさ
 MAX_FILE = 10 * 1024 * 1024  # karakuri のカードに付けられる大きさ
 
 
@@ -88,7 +88,18 @@ class ChatError(Exception):
         self.sent = sent
 
 
-async def chat(session, chat_id: str | None, text: str, on_ack, on_delta, image: tuple[bytes, str] | None = None) -> dict:
+def send(session, chat_id: str | None, text: str, images: list[tuple[bytes, str]]):
+    if not images:
+        return session.send_chat(text, chat_id)
+    if len(images) == 1:
+        return session.send_image(*images[0], chat_id, message=text)
+    # send_image は 1 枚ずつなので、同じ形の要求に並べる
+    items = [{"type": "image", "mime_type": mime, "data_base64": base64.b64encode(data).decode()} for data, mime in images]
+    body = {"message": text, "output_modality": "text", "device_id": session._device.node_id, "items": [{"type": "text", "text": text}, *items]}
+    return session._post_chat({**body, "session_id": chat_id} if chat_id else body)
+
+
+async def chat(session, chat_id: str | None, text: str, on_ack, on_delta, images: list[tuple[bytes, str]]) -> dict:
     """1 通送り、返事を届いた分から on_delta に渡す。送り直しはしない"""
     reader = _ReplyReader(MuseTurn(chat_id))
     opened = asyncio.Event()
@@ -105,7 +116,7 @@ async def chat(session, chat_id: str | None, text: str, on_ack, on_delta, image:
             if not (chat_id and isinstance(failure, HttpStreamError) and failure.status == 404):
                 raise ChatError("no", f"返事を受け取る準備ができませんでした（{_stream_problem(follower) if follower.done() else '時間切れ'}）")
             fresh = True  # Muse がまだ知らないサイドチャット。送るとできる
-        sending = asyncio.ensure_future(session.send_image(*image, chat_id, message=text) if image else session.send_chat(text, chat_id))
+        sending = asyncio.ensure_future(send(session, chat_id, text, images))
         await asyncio.wait({sending}, timeout=ACK_WAIT_S)
         if not sending.done():
             raise ChatError("unknown", "Muse が受け付けたか分かりません（時間切れ）")
@@ -486,17 +497,18 @@ class Bridge(Service):
         ok = (op == "chat" and rid is not None and rid not in self.jobs and "session" in m and (m["session"] is None or (isinstance(m["session"], str) and m["session"]))
               and isinstance(m.get("text"), str) and m["text"].strip() and len(m["text"]) <= MAX_TEXT
               and type(m.get("hold_s", 0)) in (int, float) and 0 <= m.get("hold_s", 0) <= MAX_HOLD_S)
-        image = None
-        if ok and m.get("image") is not None:
+        images = []
+        if ok:
             try:
-                image = (base64.b64decode(m["image"]["data_base64"], validate=True), m["image"]["mime_type"])
-                check_image(*image)
+                for x in m.get("images", []):
+                    images.append((base64.b64decode(x["data_base64"], validate=True), x["mime_type"]))
+                    check_image(*images[-1])
             except (ValueError, KeyError, TypeError):
                 ok = False
         if not ok:
             self.emit({"id": rid, "event": "error", "sent": "no", "error": "要求の形が正しくありません"})
             return
-        job = self.jobs[rid] = asyncio.ensure_future(self._chat(rid, m["session"], m["text"], m.get("hold_s", 0), image))
+        job = self.jobs[rid] = asyncio.ensure_future(self._chat(rid, m["session"], m["text"], m.get("hold_s", 0), images))
         job.add_done_callback(lambda _: self.jobs.pop(rid, None))
 
     def _set_watch(self, chats) -> None:
@@ -616,7 +628,7 @@ class Bridge(Service):
         except Exception as e:  # noqa: BLE001 読めなくても、会話を止めない
             self.emit({"id": rid, "event": op, "error": str(e)[:200] or type(e).__name__})
 
-    async def _chat(self, rid, chat_id: str | None, text: str, hold_s: float, image: tuple[bytes, str] | None = None) -> None:
+    async def _chat(self, rid, chat_id: str | None, text: str, hold_s: float, images: list[tuple[bytes, str]]) -> None:
         until = time.monotonic() + hold_s
         acked = started = False
 
@@ -641,7 +653,7 @@ class Bridge(Service):
                 try:
                     self.emit({"id": rid, "event": "sending"})
                     r = await chat(session, chat_id, text, on_ack,
-                                   lambda t: self.emit({"id": rid, "event": "delta", "text": t}), image)
+                                   lambda t: self.emit({"id": rid, "event": "delta", "text": t}), images)
                 finally:
                     self.talking -= 1
             self.emit({"id": rid, "event": "done", **r})

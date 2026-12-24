@@ -157,6 +157,13 @@ async def main_chat() -> None:
             while True:
                 yield await events.get()
 
+        class _device:
+            node_id = "node"
+
+        async def _post_chat(self, body):
+            sent.append(body)
+            return self.reply(body["message"])
+
         async def send_image(self, data, mime, chat, *, message):
             sent.append((data, mime, message, chat))
             return self.reply(message)
@@ -183,11 +190,17 @@ async def main_chat() -> None:
     await asyncio.wait_for(asyncio.gather(*b.jobs.values()), 20)
     assert sent == [("やあ", None)] and out[-1] == {"id": 1, "event": "done", "text": "返事です", "rewritten": False}, out
     jpeg = {"mime_type": "image/jpeg", "data_base64": "/9j/"}
-    b.handle({"id": 3, "op": "chat", "session": None, "text": "これは？", "image": jpeg})
+    b.handle({"id": 3, "op": "chat", "session": None, "text": "これは？", "images": [jpeg]})
     await asyncio.wait_for(asyncio.gather(*b.jobs.values()), 20)
     assert sent[1:] == [(b"\xff\xd8\xff", "image/jpeg", "これは？", None)] and out[-1]["text"] == "返事です", (sent, out)
+    b.handle({"id": 5, "op": "chat", "session": None, "text": "2 枚", "images": [jpeg, jpeg]})
+    await asyncio.wait_for(asyncio.gather(*b.jobs.values()), 20)
+    item = {"type": "image", **jpeg}
+    assert sent[2] == {"message": "2 枚", "output_modality": "text", "device_id": "node", "items": [{"type": "text", "text": "2 枚"}, item, item]}, sent[2]
+    assert out[-1]["text"] == "返事です", out[-1]
+    B.send(session, "side", "x", [(b"a", "image/png")] * 2).close()
     for bad in ({**jpeg, "mime_type": "image/heic"}, {**jpeg, "data_base64": "?"}, {**jpeg, "data_base64": "AAAA" * 800_000}, {}, "x"):
-        b.handle({"id": 4, "op": "chat", "session": None, "text": "x", "image": bad})
+        b.handle({"id": 4, "op": "chat", "session": None, "text": "x", "images": [jpeg, bad]})
         assert out[-1]["sent"] == "no" and not b.jobs, out[-1]
     b.handle({"id": 2, "op": "chat", "text": "行き先なし"})
     assert out[-1]["sent"] == "no", out[-1]

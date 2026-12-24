@@ -11,7 +11,7 @@ import type { MuseChat } from "../src/chats.js";
 import { parseConfig } from "../src/config.js";
 import { MuseConnection, MuseError, type MuseStatus } from "../src/connection.js";
 import { OwnerGate, type WireMessage } from "../src/gate.js";
-import { MAX_IMAGE, toMuseImage } from "../src/images.js";
+import { MAX_IMAGE, MAX_IMAGES, toMuseImage, toMuseImages } from "../src/images.js";
 import { createMuseServer } from "../src/server.js";
 import { runCommand, SleepCommand } from "../src/sleep-command.js";
 
@@ -373,19 +373,30 @@ describe("画像を送る", () => {
     expect(Buffer.from(r!.data, "base64").length).toBeLessThanOrEqual(MAX_IMAGE);
   }, 60_000);
 
-  it("橋まで届ける。2 枚以上や読めない画像は、文も送らずに断る", async () => {
+  it.runIf(process.platform === "darwin")("何枚でも、全部で 1 枚分の上限に収める。1 枚でも読めなければ undefined", async () => {
+    const big = dataUrl(bmp(1200), "image/bmp");
+    const r = await toMuseImages([big, big, dataUrl(PNG)]);
+    expect(r?.map((x) => x.mimeType)).toEqual(["image/jpeg", "image/jpeg", "image/png"]);
+    expect(r!.reduce((n, x) => n + Buffer.from(x.data, "base64").length, 0)).toBeLessThanOrEqual(MAX_IMAGE);
+    expect(await toMuseImages([dataUrl(PNG), dataUrl(Buffer.from("x"))])).toBeUndefined();
+  }, 60_000);
+
+  it("橋まで届ける。多すぎるときや読めない画像は、文も送らずに断る", async () => {
     const { g, c, post } = await serve();
     await until(() => c.status().state === "connected");
     const spy = vi.spyOn(c, "chat");
     g.onEvent(started("これは？"));
     expect(await (await post([withImages("これは？", dataUrl(PNG))])).text()).toContain(`image/png ${PNG.toString("base64").length}`);
-    expect(spy).toHaveBeenCalledTimes(1);
     g.onEvent(started("2 枚"));
-    const two = await post([withImages("2 枚", dataUrl(PNG), dataUrl(PNG))]);
-    expect([two.status, await two.text()]).toEqual([400, expect.stringContaining("1 枚")]);
+    const one = `image/png ${PNG.toString("base64").length}`;
+    expect(await (await post([withImages("2 枚", dataUrl(PNG), dataUrl(PNG))])).text()).toContain(`${one},${one}`);
+    expect(spy).toHaveBeenCalledTimes(2);
+    g.onEvent(started("多い"));
+    const many = await post([withImages("多い", ...Array.from({ length: MAX_IMAGES + 1 }, () => dataUrl(PNG)))]);
+    expect([many.status, await many.text()]).toEqual([400, expect.stringContaining("10 枚まで")]);
     g.onEvent(started("壊れた"));
     expect((await post([withImages("壊れた", dataUrl(Buffer.from("x")))])).status).toBe(400);
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -5,7 +5,7 @@ import type { Logger } from "@karakuri/plugin-sdk";
 import type { MuseChat } from "./chats.js";
 import { MuseError, type MuseTransport } from "./connection.js";
 import type { OwnerGate, WireMessage } from "./gate.js";
-import { toMuseImage } from "./images.js";
+import { MAX_IMAGES, toMuseImages } from "./images.js";
 
 /** 要求には、会話に残っている前の画像も縮めずに入ってくる */
 const MAX_BODY = 256 * 1024 * 1024;
@@ -70,12 +70,12 @@ export function createMuseServer(d: ServerDeps): Server {
     if (ac.signal.aborted) return;
     if (!claim) return refuse(res, 400, "Muse に送るのは、持ち主本人の新しい発言だけです（記憶の更新・要約・予定・ほかの Bot からの依頼は送りません）");
 
-    const [url, ...more] = claim.images ?? [];
     // 文だけを送ると、画像も届いたように見えるので、送れなければ発言ごと断る
-    if (more.length) return refuse(res, 400, "Muse に送れる画像は、1 回に 1 枚です。この発言は Muse に送っていません");
-    const image = url === undefined ? undefined : await toMuseImage(url);
+    const urls = claim.images ?? [];
+    if (urls.length > MAX_IMAGES) return refuse(res, 400, `Muse に送れる画像は、1 回に ${MAX_IMAGES} 枚までです。この発言は Muse に送っていません`);
+    const images = await toMuseImages(urls);
     if (ac.signal.aborted) return;
-    if (url !== undefined && !image) return refuse(res, 400, "画像を Muse が受け取れる形にできませんでした。この発言は Muse に送っていません");
+    if (!images) return refuse(res, 400, "画像を Muse が受け取れる形にできませんでした。この発言は Muse に送っていません");
 
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
     const id = `chatcmpl-${randomUUID()}`;
@@ -88,7 +88,7 @@ export function createMuseServer(d: ServerDeps): Server {
       const r = await d.muse.chat({
         chat: target.chat,
         text: claim.text,
-        ...(image ? { image } : {}),
+        ...(images.length ? { images } : {}),
         onAck: () => void d.chats.used(target.id, claim.agentId).catch((e) => d.logger.warn("muse chat not saved", { error: String(e) })),
         holdSeconds: HOLD_SECONDS,
         signal: ac.signal,

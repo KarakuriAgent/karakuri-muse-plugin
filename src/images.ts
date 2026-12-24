@@ -8,8 +8,9 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 export const MAX_IMAGE = 2 * 1024 * 1024;
+export const MAX_IMAGES = 10;
 /** 長い辺の長さ。収まるまで順に試す */
-const SIDES = [2048, 1536, 1024];
+const SIDES = [2048, 1536, 1024, 768, 512];
 const SIPS_WAIT_MS = 30_000;
 
 export interface MuseImage {
@@ -26,13 +27,19 @@ function typeOf(b: Buffer): string | undefined {
   return b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP" ? "image/webp" : undefined;
 }
 
+/** 全部で MAX_IMAGE に収める。まとめて受け取れる大きさが分からないので、1 枚のときの上限を分け合う。1 枚でも直せなければ undefined */
+export async function toMuseImages(urls: string[]): Promise<MuseImage[] | undefined> {
+  const images = await Promise.all(urls.map((u) => toMuseImage(u, Math.floor(MAX_IMAGE / urls.length))));
+  return images.every((x) => x !== undefined) ? images : undefined;
+}
+
 /** data: の URL を直す。画像として読めなければ undefined */
-export async function toMuseImage(url: string): Promise<MuseImage | undefined> {
+export async function toMuseImage(url: string, max = MAX_IMAGE): Promise<MuseImage | undefined> {
   const body = /^data:image\/[^,]*;base64,(.+)$/s.exec(url)?.[1];
   if (!body) return undefined;
   const bytes = Buffer.from(body, "base64");
   const mimeType = typeOf(bytes);
-  if (mimeType && bytes.length <= MAX_IMAGE) return { mimeType, data: bytes.toString("base64") };
+  if (mimeType && bytes.length <= max) return { mimeType, data: bytes.toString("base64") };
 
   const dir = await mkdtemp(join(tmpdir(), "karakuri-muse-"));
   try {
@@ -46,7 +53,7 @@ export async function toMuseImage(url: string): Promise<MuseImage | undefined> {
       // -Z は小さい画像を引き伸ばすので、元の長さを超えさせない
       await run("/usr/bin/sips", ["-s", "format", "jpeg", "-s", "formatOptions", "80", "-Z", String(Math.min(side, long)), from, "--out", to], { timeout: SIPS_WAIT_MS });
       const out = await readFile(to);
-      if (typeOf(out) === "image/jpeg" && out.length <= MAX_IMAGE) return { mimeType: "image/jpeg", data: out.toString("base64") };
+      if (typeOf(out) === "image/jpeg" && out.length <= max) return { mimeType: "image/jpeg", data: out.toString("base64") };
     }
     return undefined;
   } catch {

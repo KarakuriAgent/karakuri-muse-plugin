@@ -33,7 +33,7 @@ export interface ChatRequest {
   /** サイドチャットの UUID。null ならメインチャット */
   chat: string | null;
   text: string;
-  image?: MuseImage;
+  images?: MuseImage[];
   /** Muse が起きるのを待つ長さ（秒） */
   holdSeconds: number;
   signal?: AbortSignal;
@@ -140,7 +140,7 @@ export class MuseConnection implements MuseTransport, ToolLink {
         reject: (e) => (end(), reject(e)),
       });
       req.signal?.addEventListener("abort", cancel, { once: true });
-      this.write({ id, op: "chat", session: req.chat, text: req.text, ...(req.image ? { image: { mime_type: req.image.mimeType, data_base64: req.image.data } } : {}), hold_s: req.holdSeconds });
+      this.write({ id, op: "chat", session: req.chat, text: req.text, ...(req.images ? { images: req.images.map((x) => ({ mime_type: x.mimeType, data_base64: x.data })) } : {}), hold_s: req.holdSeconds });
     });
   }
 
