@@ -43,6 +43,8 @@ const UPGRADE = 8;
 /** 0.4.0 が出していた文。今は確認のカードで足りる */
 const OLD_NOTE = "ほかの Muse とのやりとりで、確認が要ることがあります。Muse アプリで見てください";
 const APPROVALS = "approvals";
+/** 確認を出せなかったことの印。チャットの名前と重ならない */
+const ASKING = Symbol("asking");
 
 /** まだ答えていない選択肢 */
 interface OpenChoice {
@@ -92,6 +94,8 @@ export interface SpokenDeps {
 
 export class Spoken {
   private queue: Promise<void> = Promise.resolve();
+  /** 確認は、発言とは別の列で出す。発言は返事が終わるまで待たされ、その返事は確認の答えを待っていることがある */
+  private asking: Promise<void> = Promise.resolve();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private liveTimer: ReturnType<typeof setTimeout> | undefined;
   private live: { chat: string | null; text: string }[] = [];
@@ -99,7 +103,7 @@ export class Spoken {
   private stopped = false;
   /** 最後に届いた、確認の一覧。見直しで出し直したカードの答えを知るのに使う */
   private snapshot: { full: boolean; items: Approval[] } | undefined;
-  private problems = new Map<string | null, string>();
+  private problems = new Map<string | symbol | null, string>();
 
   constructor(private readonly d: SpokenDeps) {}
 
@@ -108,13 +112,33 @@ export class Spoken {
   }
 
   /** 同じ履歴が続けて届いても 2 度出さないよう、1 つずつ処理する */
-  receive(b: SpokenBatch): Promise<void> {
-    return (this.queue = this.queue
-      .then(() => this.take(b))
-      .catch((e) => (e instanceof Refused ? this.fail(b.chat, REASON[e.reason], e.reason) : this.fail(b.chat, "Bot の発言として出せませんでした", String(e)))));
+  async receive(b: SpokenBatch): Promise<void> {
+    const asked = (b.live ?? []).flatMap((o) => approvalsIn(o.type, o.data) ?? []);
+    for (const a of asked) void this.ask(a);
+    this.queue = this.queue
+      .then(() => this.take(b, asked.length > 0))
+      .catch((e) => this.failed(b.chat, e));
+    await this.queue;
+    await this.asking;
   }
 
-  private async take(b: SpokenBatch): Promise<void> {
+  private ask(a: { full: boolean; items: Approval[] }): Promise<void> {
+    if (a.full) this.snapshot = a;
+    return (this.asking = this.asking
+      .then(async () => {
+        if (this.stopped) return;
+        await this.takeApprovals(a);
+        if (this.problems.delete(ASKING)) this.d.onChange();
+      })
+      .catch((e) => this.failed(ASKING, e)));
+  }
+
+  private failed(where: string | symbol | null, e: unknown): void {
+    if (e instanceof Refused) this.fail(where, REASON[e.reason], e.reason);
+    else this.fail(where, "Bot の発言として出せませんでした", String(e));
+  }
+
+  private async take(b: SpokenBatch, asked: boolean): Promise<void> {
     if (this.stopped) return;
     const key = seenKey(b.chat);
     const seen = await this.d.kv.get<number>(key);
@@ -127,15 +151,9 @@ export class Spoken {
     // 控えに失敗しても、発言は出す
     if (await keepOdd(this.d.kv, b.chat, [...odd, ...live]).catch((e) => void this.d.logger.warn("muse unsupported message not recorded", { error: String(e) }))) this.d.onChange();
     // 発言を出せなくても失わないよう、知らないものは先にためる
-    const approvals: { full: boolean; items: Approval[] }[] = [];
     const cards: Post[] = [];
     for (const o of live) {
-      const found = approvalsIn(o.type, o.data);
-      if (found) {
-        approvals.push(found);
-        if (found.full) this.snapshot = found;
-        continue;
-      }
+      if (approvalsIn(o.type, o.data)) continue; // receive が別の列に回した
       const view = await show(o.type, o.data, this.d.image, this.d.file);
       if (typeof view === "object" && view.notice) {
         await this.notice(b.chat, { ...view, id: `notice:${o.id}` });
@@ -150,7 +168,7 @@ export class Spoken {
       await this.d.kv.set(key, Math.max(seen ?? 0, b.last));
       await this.d.kv.set(rawKey, Math.max(rawSeen, b.last));
     } else {
-      if ((await this.upgrade(b, botId)) && this.snapshot && !approvals.length) approvals.push(this.snapshot);
+      if ((await this.upgrade(b, botId)) && this.snapshot && !asked) void this.ask(this.snapshot);
       for (const p of [...cards, ...(await this.toPosts(b.items.filter((x) => x.seq > seen), odd, b.chat))]) {
         if (this.stopped) return;
         const messageId = await this.post(botId, p);
@@ -162,7 +180,6 @@ export class Spoken {
       if (b.last > rawSeen) await this.d.kv.set(rawKey, b.last);
       await this.closeChoices(b.chat, b.users ?? []);
     }
-    for (const a of approvals) await this.takeApprovals(a);
     if (this.problems.delete(b.chat)) this.d.onChange();
     await this.flushLive();
   }
@@ -175,8 +192,8 @@ export class Spoken {
   }
 
   /** 出せたら、メッセージの ID を返す。もう出してあれば undefined */
-  private async post(botId: string, v: View & { id: string }): Promise<string | undefined> {
-    const r: PluginPostResult = await this.d.bots.post({ botId, sourceName: "Muse", text: v.text, dedupeKey: v.id, ...(v.card ? { card: v.card } : {}), ...(v.notice ? { notice: true as const } : {}) });
+  private async post(botId: string, v: View & { id: string }, now = false): Promise<string | undefined> {
+    const r: PluginPostResult = await this.d.bots.post({ botId, sourceName: "Muse", text: v.text, dedupeKey: v.id, ...(v.card ? { card: v.card } : {}), ...(v.notice ? { notice: true as const } : {}), ...(now ? { now: true as const } : {}) });
     if (r.accepted) return r.messageId;
     if (r.reason !== "duplicate") throw new Refused(r.reason);
     return undefined;
@@ -249,7 +266,7 @@ export class Spoken {
       }
       const botId = this.d.botId(a.scope) ?? this.d.botId(null);
       if (open[a.id] || !botId) continue;
-      const messageId = await this.post(botId, { ...(await approvalView(a, this.d.image)), id: `approval:${a.id}` });
+      const messageId = await this.post(botId, { ...(await approvalView(a, this.d.image)), id: `approval:${a.id}` }, true);
       if (!messageId) continue;
       open[a.id] = { botId, messageId, title: approvalTitle(a) };
       await this.d.kv.set(APPROVALS, open);
@@ -377,7 +394,7 @@ export class Spoken {
     this.liveTimer.unref();
   }
 
-  private fail(chat: string | null, message: string, reason: string): void {
+  private fail(chat: string | symbol | null, message: string, reason: string): void {
     if (this.stopped) return;
     this.d.logger.warn("muse message not shown", { reason });
     this.problems.set(chat, message);

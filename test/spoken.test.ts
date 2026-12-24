@@ -17,18 +17,19 @@ function rig() {
   const posted: PluginPostInput[] = [];
   let answer: PluginPostResult = { accepted: true, messageId: "m" };
   let retries = 0;
+  let hold: (i: PluginPostInput) => Promise<void> | undefined = () => undefined;
   const bots = new Map<string | null, string>([[null, "muse"], ["side", "work"]]);
   const updated: PluginPostUpdate[] = [];
   const removed: string[] = [];
   const old: Awaited<ReturnType<PluginBotsFacade["posted"]>>["messages"] = [];
   const bots_ = {
-    post: async (i: PluginPostInput) => (answer.accepted ? (posted.push(i), { ...answer, messageId: `m${posted.length}` }) : answer),
+    post: async (i: PluginPostInput) => (await hold(i), answer.accepted ? (posted.push(i), { ...answer, messageId: `m${posted.length}` }) : answer),
     update: async (u: PluginPostUpdate) => (updated.push(u), true),
     remove: async (_b: string, id: string) => (removed.push(id), true),
     posted: async () => ({ messages: old }),
   };
   const s = new Spoken({ kv, logger: silent, botId: (chat) => bots.get(chat), retry: () => retries++, onChange() {}, retryMs: 1, liveMs: 20, bots: bots_, image: async (p) => (p.includes("lost") ? undefined : `data:image/png;base64,${p}`), file: async (p) => (p.includes("lost") ? undefined : `b64:${p}`) });
-  return { s, kv, bots, posted, updated, removed, old, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries };
+  return { s, kv, bots, posted, updated, removed, old, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries, hold: (f: typeof hold) => (hold = f) };
 }
 const item = (seq: number) => ({ seq, id: `id${seq}`, text: `発言${seq}` });
 
@@ -287,6 +288,22 @@ it("確認を 1 度だけ出し、答えが出たら書き換える", async () =
   // 形の分からない確認は、届いたまま出す
   await r.s.receive({ chat: null, items: [], last: 0, live: [odd(0, { payload: { what: 1 } }, "approval.requested")] });
   expect(r.texts().at(-1)).toContain("approval.requested");
+});
+
+it("返事が終わるのを待っている発言があっても、確認は先に出す", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  let release = () => {};
+  const held = new Promise<void>((ok) => (release = ok));
+  r.hold((p) => (p.now ? undefined : held));
+  const said = r.s.receive({ chat: null, items: [item(1)], last: 1 });
+  const ask = { approval_id: "a", status: "pending", display: { card_title: "ルールを更新しますか？" } };
+  const asked = r.s.receive({ chat: null, items: [], last: 1, live: [odd(0, { payload: { pending_approvals: [ask] } }, "approvals.snapshot")] });
+  await new Promise((f) => setTimeout(f, 10));
+  expect(r.posted.map((p) => [p.text, p.now])).toEqual([["Muse が確認を求めています：ルールを更新しますか？", true]]);
+  release();
+  await Promise.all([said, asked]);
+  expect(r.texts()).toEqual([expect.stringContaining("ルールを更新"), "発言1"]);
 });
 
 it("前の版が生のまま出した発言を、カードに置き換えるか、消す", async () => {
