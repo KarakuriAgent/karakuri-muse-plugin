@@ -29,6 +29,7 @@ rl.on("line", (l) => {
   if (m.op === "commands") return Object.keys(m.commands).length ? out({ event: "registered", ok: !JSON.stringify(m.commands).includes("REJECT") }) : undefined;
   if (m.op === "measure") return out({ id: m.id, event: "measured", bytes: 300 + JSON.stringify(m.commands).length, limit: LIMIT });
   if (m.op === "answer") return calls.get(m.call)?.(m);
+  if (m.op === "file") return out({ id: m.id, event: "file", ...(m.path.endsWith(".sh") ? { data: "" } : { error: "HTTP 404" }) });
   if (m.op === "image") return out({ id: m.id, event: "image", ...(m.path.endsWith(".png") ? { url: "data:image/png;base64,AA==" } : { error: "HTTP 404" }) });
   if (m.op === "cancel") {
     const i = held.findIndex((h) => h.id === m.id);

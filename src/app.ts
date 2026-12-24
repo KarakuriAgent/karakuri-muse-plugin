@@ -57,6 +57,7 @@ export class MuseApp {
       botId: (chat) => this.chats.byChat(chat)?.botId,
       bots,
       image: async (path) => this.connection?.image(path),
+      file: async (path) => this.connection?.file(path),
       retry: () => this.watch(),
       onChange: () => this.d.onChange(),
     });

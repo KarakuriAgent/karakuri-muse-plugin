@@ -151,6 +151,8 @@ describe("接続", () => {
     await until(() => c.status().state === "connected");
     expect(await c.image("workspace/a.png")).toBe("data:image/png;base64,AA==");
     expect(await c.image("workspace/none")).toBeUndefined();
+    expect(await c.file("workspace/empty.sh")).toBe("");
+    expect(await c.file("workspace/none")).toBeUndefined();
   });
 
   it("落ちたら、届いたかどうかを添えて失敗し、起動し直す", async () => {

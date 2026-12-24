@@ -27,7 +27,7 @@ function rig() {
     remove: async (_b: string, id: string) => (removed.push(id), true),
     posted: async () => ({ messages: old }),
   };
-  const s = new Spoken({ kv, logger: silent, botId: (chat) => bots.get(chat), retry: () => retries++, onChange() {}, retryMs: 1, liveMs: 20, bots: bots_, image: async (p) => (p.includes("lost") ? undefined : `data:image/png;base64,${p}`) });
+  const s = new Spoken({ kv, logger: silent, botId: (chat) => bots.get(chat), retry: () => retries++, onChange() {}, retryMs: 1, liveMs: 20, bots: bots_, image: async (p) => (p.includes("lost") ? undefined : `data:image/png;base64,${p}`), file: async (p) => (p.includes("lost") ? undefined : `b64:${p}`) });
   return { s, kv, bots, posted, updated, removed, old, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries };
 }
 const item = (seq: number) => ({ seq, id: `id${seq}`, text: `発言${seq}` });
@@ -164,6 +164,22 @@ it("選択肢・画像・リンクを、発言に添えて出す。知ってい�
     ["[集まり](<https://luma.com/x>)", undefined],
   ]);
   expect(r.posted[0]!.card!.waiting).toBe(true);
+});
+
+it("ファイルは保存ボタンで出し、取り寄せられなければ名前だけにする。前に生で出したものは置き換える", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  await r.kv.set("upgraded:main", 5);
+  const live = (seq: number, name: string) => odd(seq, { payload: { kind: "file", data: { file: { label: name, mime: "text/plain", path: `sandbox://workspace/${name}` } } } }, "delta.presentation");
+  const raw = (o: { type: string; data?: unknown }) => `対応していない型：\`${o.type}\`\n\n\`\`\`json\n${JSON.stringify(o.data, null, 2)}\n\`\`\``;
+  r.old.push({ id: "old", text: [raw(live(1, "a.sh")), raw(live(2, "b.json"))].join("\n\n"), at: "" });
+  await r.s.receive({ chat: null, items: [], last: 4, odd: [live(3, "c.sh"), live(4, "lost.sh")] });
+  const block = (name: string) => ({ type: "file", name, mimeType: "text/plain", data: `b64:workspace/${name}` });
+  expect(r.updated).toEqual([{ botId: "muse", messageId: "old", text: "ファイル：a.sh\n\nファイル：b.json", card: { blocks: [block("a.sh"), block("b.json")] } }]);
+  expect(r.posted.map((p) => [p.text, p.card?.blocks])).toEqual([
+    ["ファイル：c.sh", [block("c.sh")]],
+    ["ファイル：lost.sh", [expect.objectContaining({ type: "text", style: "muted" })]],
+  ]);
 });
 
 it("知らない形の部品と、危ないリンクは、届いたまま出す", async () => {

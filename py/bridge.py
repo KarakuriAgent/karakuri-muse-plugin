@@ -23,6 +23,8 @@ asleep は、Muse の VM に届かないとき（休んでいる）。SDK が起
      ほかに "live":[…]（形は odd と同じで seq は 0）。履歴に残らず、受信にだけ流れた知らないもの
   → {"id":2,"op":"image","path":"workspace/…"}   Muse の中の画像を読む
   ← {"id":2,"event":"image","url":"data:image/…"}   読めなければ url がなく、error に理由
+  → {"id":3,"op":"file","path":"workspace/…"}   Muse の中のファイルを読む
+  ← {"id":3,"event":"file","data":"<base64>"}   読めなければ data がなく、error に理由
 
 rewritten は、流した delta をつないだものと全文が食い違うとき true。
   → {"op":"commands","commands":{"karakuri.…":{…}}}   Muse に見せるコマンド。最初の 1 回を待ってからつなぐ。変わったら、返事の途中を避けてつなぎ直す
@@ -76,6 +78,7 @@ MAX_WATCH = 8
 COMMAND_WAIT_S = 90
 FIRST_COMMANDS_S = 5
 MAX_IMAGE = 1_450_000  # karakuri のカードに入る大きさ（base64 で 200 万文字）
+MAX_FILE = 10 * 1024 * 1024  # karakuri のカードに付けられる大きさ
 
 
 class ChatError(Exception):
@@ -470,8 +473,8 @@ class Bridge(Service):
             if answer is not None and not answer.done():
                 answer.set_result({"ok": True, "payload": m.get("payload")} if m.get("ok") is True else {"ok": False, "error": str(m.get("error") or "failed")})
             return
-        if op == "image":
-            job = asyncio.ensure_future(self._image(rid, m.get("path")))
+        if op in ("image", "file"):
+            job = asyncio.ensure_future(self._fetch(rid, op, m.get("path")))
             self.reading.add(job)
             job.add_done_callback(self.reading.discard)
             return
@@ -569,18 +572,18 @@ class Bridge(Service):
             self.emit({"event": "spoken", "chat": chat_id, "items": items, "last": last, "odd": odd, "live": live, "users": users(events)})
 
     @staticmethod
-    async def _read(session, path: str) -> tuple[int, bytes]:
-        async with session.stream_http("GET", path, headers=[Header("Accept", "*/*")], max_buffer_bytes=MAX_IMAGE) as stream:
+    async def _read(session, path: str, limit: int) -> tuple[int, bytes]:
+        async with session.stream_http("GET", path, headers=[Header("Accept", "*/*")], max_buffer_bytes=limit) as stream:
             data = b""
             if stream.status == 200:
                 async for chunk in stream:
                     data += chunk
-                    if len(data) > MAX_IMAGE:
+                    if len(data) > limit:
                         raise ValueError("too large")
             return stream.status, data
 
-    async def _image(self, rid, path) -> None:
-        """Muse の VM の中の画像を読む。読むだけで、何も変えない"""
+    async def _fetch(self, rid, op: str, path) -> None:
+        """Muse の VM の中の画像かファイルを読む。読むだけで、何も変えない"""
         try:
             if not (isinstance(path, str) and path.startswith("workspace/") and ".." not in path.split("/")):
                 raise ValueError("path")
@@ -590,17 +593,20 @@ class Bridge(Service):
             # SDK の説明書にある、ファイルを読む口。どこからの相対かは書かれていないので、
             # なければ workspace/ を除いても試す
             for p in (path, path.removeprefix("workspace/")):
-                status, data = await self._read(session, "/fs/raw/" + quote(p))
+                status, data = await self._read(session, "/fs/raw/" + quote(p), MAX_IMAGE if op == "image" else MAX_FILE)
                 if status != 404:
                     break
             if status != 200:
                 raise ValueError(f"HTTP {status}")
+            encoded = base64.b64encode(data).decode()
+            if op == "file":
+                return self.emit({"id": rid, "event": "file", "data": encoded})
             mime = image_type(data)
             if not mime:
                 raise ValueError("not an image")
-            self.emit({"id": rid, "event": "image", "url": f"data:{mime};base64,{base64.b64encode(data).decode()}"})
-        except Exception as e:  # noqa: BLE001 画像が読めなくても、会話を止めない
-            self.emit({"id": rid, "event": "image", "error": str(e)[:200] or type(e).__name__})
+            self.emit({"id": rid, "event": "image", "url": f"data:{mime};base64,{encoded}"})
+        except Exception as e:  # noqa: BLE001 読めなくても、会話を止めない
+            self.emit({"id": rid, "event": op, "error": str(e)[:200] or type(e).__name__})
 
     async def _chat(self, rid, chat_id: str | None, text: str, hold_s: float) -> None:
         until = time.monotonic() + hold_s

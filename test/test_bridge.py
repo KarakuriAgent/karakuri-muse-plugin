@@ -213,7 +213,12 @@ async def images() -> None:
     await asyncio.gather(*b.reading)
     urls = {m["id"]: m.get("url") for m in out}
     assert urls == {0: "data:image/jpeg;base64,/9j/", 1: None, 2: None, 3: None, 4: None, 5: None}, out
-    assert sorted(p for _, p in asked) == ["/fs/raw/none", "/fs/raw/workspace/a%20b.jpg", "/fs/raw/workspace/html", "/fs/raw/workspace/none"], asked
+    out.clear()
+    for i, path in enumerate(["workspace/html", "workspace/none", "/etc/passwd"]):
+        b.handle({"id": i, "op": "file", "path": path})
+    await asyncio.gather(*b.reading)
+    assert {m["id"]: (m["event"], m.get("data")) for m in out} == {0: ("file", "PGh0bWw+"), 1: ("file", None), 2: ("file", None)}, out
+    assert sorted({p for _, p in asked}) == ["/fs/raw/none", "/fs/raw/workspace/a%20b.jpg", "/fs/raw/workspace/html", "/fs/raw/workspace/none"], asked
 
 
 asyncio.run(images())

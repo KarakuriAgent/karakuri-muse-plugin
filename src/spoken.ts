@@ -1,7 +1,7 @@
 // Muse から届いたものを、そのチャットで話している Bot の発言として karakuri の会話に出す
 import { createHash } from "node:crypto";
 import type { Logger, PluginBotsFacade, PluginKv, PluginPostResult } from "@karakuri/plugin-sdk";
-import { type Approval, approvalsIn, approvalTitle, approvalView, closedChoices, cutApprovals, renewChoices, withoutMarks, type FetchImage, merge, settledView, show, type View } from "./cards.js";
+import { type Approval, approvalsIn, approvalTitle, approvalView, closedChoices, cutApprovals, renewChoices, withoutMarks, type FetchFile, type FetchImage, merge, settledView, show, type View } from "./cards.js";
 import { keepOdd, type OddItem } from "./odd.js";
 
 export interface SpokenItem {
@@ -39,7 +39,7 @@ const rawSeenKey = (chat: string | null) => `raw:${chat ?? "main"}`;
 const choicesKey = (chat: string | null) => `choices:${chat ?? "main"}`;
 const upgradedKey = (chat: string | null) => `upgraded:${chat ?? "main"}`;
 /** 見直しの版。対応する型を増やして、もう一度見直したいときに上げる */
-const UPGRADE = 5;
+const UPGRADE = 6;
 /** 0.4.0 が出していた文。今は確認のカードで足りる */
 const OLD_NOTE = "ほかの Muse とのやりとりで、確認が要ることがあります。Muse アプリで見てください";
 const APPROVALS = "approvals";
@@ -82,6 +82,7 @@ export interface SpokenDeps {
   botId(chat: string | null): string | undefined;
   bots: Pick<PluginBotsFacade, "post" | "update" | "remove" | "posted">;
   image: FetchImage;
+  file: FetchFile;
   /** 出せなかった分を、もう一度橋に尋ねる */
   retry(): void;
   onChange(): void;
@@ -135,7 +136,7 @@ export class Spoken {
         if (found.full) this.snapshot = found;
         continue;
       }
-      const view = await show(o.type, o.data, this.d.image);
+      const view = await show(o.type, o.data, this.d.image, this.d.file);
       if (typeof view === "object" && view.notice) {
         await this.notice(b.chat, { ...view, id: `notice:${o.id}` });
         continue;
@@ -193,7 +194,7 @@ export class Spoken {
       const item = items.find((i) => i.seq === seq);
       const o = odd.find((x) => x.seq === seq);
       const id = `raw:${chat ?? "main"}:${seq}`;
-      const view = o ? await show(o.type, o.data, this.d.image) : "quiet";
+      const view = o ? await show(o.type, o.data, this.d.image, this.d.file) : "quiet";
       const text = item && (item.text.length > MAX_POST ? `${item.text.slice(0, MAX_POST - 40)}\n\n（長いため、続きは Muse アプリで）` : item.text);
       if (typeof view === "object") {
         if (!text) push({ ...view, seq, id: item?.id ?? id });
@@ -276,11 +277,11 @@ export class Spoken {
       await this.d.bots.update({ botId, messageId: m.id, ...(text && text !== m.text ? { text } : {}), ...(card ? { card } : {}) });
       m.text = text || m.text;
     }
-    // 取り寄せられなかった画像。場所は会話に残していないので、履歴にあるものだけやり直す
+    // 取り寄せられなかった画像とファイル。場所は会話に残していないので、履歴にあるものだけやり直す
     for (const o of odd) {
-      const v = await show(o.type, o.data, this.d.image);
-      if (typeof v !== "object" || !v.card?.blocks.some((b) => b.type === "image")) continue;
-      const m = posted.find((x) => x.text === v.text);
+      const v = await show(o.type, o.data, this.d.image, this.d.file);
+      if (typeof v !== "object" || !v.card?.blocks.some((b) => b.type === "image" || b.type === "file")) continue;
+      const m = posted.find((x) => x.text === v.text && !x.card?.blocks.some((b) => b.type === "file"));
       if (m) await this.d.bots.update({ botId, messageId: m.id, card: v.card });
     }
     for (const m of posted) {
@@ -307,7 +308,7 @@ export class Spoken {
           continue;
         }
         if (approvalsIn(type, data)?.full) continue; // 今の分は、つないだときにまた届く
-        const v = await show(type, data, this.d.image);
+        const v = await show(type, data, this.d.image, this.d.file);
         if (v === "quiet") continue;
         if (v !== "raw" && v.notice) {
           // メインチャットの Bot の会話にも同じものがある

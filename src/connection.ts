@@ -150,6 +150,15 @@ export class MuseConnection implements MuseTransport, ToolLink {
 
   /** Muse の中の画像を data: の URL で返す。取れなければ undefined */
   image(path: string): Promise<string | undefined> {
+    return this.fetch("image", path);
+  }
+
+  /** Muse の中のファイルを base64 で返す。取れなければ undefined */
+  file(path: string): Promise<string | undefined> {
+    return this.fetch("file", path);
+  }
+
+  private fetch(op: "image" | "file", path: string): Promise<string | undefined> {
     if (!this.child || !path) return Promise.resolve(undefined);
     return new Promise((resolve) => {
       const id = ++this.seq;
@@ -160,7 +169,7 @@ export class MuseConnection implements MuseTransport, ToolLink {
       };
       const timer = setTimeout(end, IMAGE_WAIT_MS);
       this.images.set(id, end);
-      this.write({ id, op: "image", path });
+      this.write({ id, op, path });
     });
   }
 
@@ -224,7 +233,7 @@ export class MuseConnection implements MuseTransport, ToolLink {
   }
 
   private receive(line: string): void {
-    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; odd?: OddItem[]; live?: OddItem[]; users?: SpokenBatch["users"]; url?: string; last?: number; call?: string; name?: string; params?: Record<string, unknown>; ok?: boolean; bytes?: number; limit?: number };
+    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; odd?: OddItem[]; live?: OddItem[]; users?: SpokenBatch["users"]; url?: string; last?: number; call?: string; name?: string; params?: Record<string, unknown>; ok?: boolean; bytes?: number; limit?: number; data?: string };
     try {
       m = JSON.parse(line);
     } catch {
@@ -242,6 +251,10 @@ export class MuseConnection implements MuseTransport, ToolLink {
     if (m.event === "image" && m.id !== undefined) {
       if (!m.url) this.o.logger.warn("muse image not loaded", { reason: m.error });
       return this.images.get(m.id)?.(m.url);
+    }
+    if (m.event === "file" && m.id !== undefined) {
+      if (m.data === undefined) this.o.logger.warn("muse file not loaded", { reason: m.error });
+      return this.images.get(m.id)?.(m.data);
     }
     const job = m.id === undefined ? undefined : this.jobs.get(m.id);
     if (!job) return;

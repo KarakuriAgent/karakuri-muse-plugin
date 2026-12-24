@@ -14,6 +14,8 @@ export type Shown = View | "quiet" | "raw";
 
 /** Muse の中の画像を取り寄せる。取れなければ undefined */
 export type FetchImage = (path: string) => Promise<string | undefined>;
+/** Muse の中のファイルを base64 で取り寄せる。取れなければ undefined */
+export type FetchFile = (path: string) => Promise<string | undefined>;
 
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Obj) : {});
@@ -73,7 +75,7 @@ export function renewChoices(card: PluginCard | undefined): PluginCard | undefin
 /** 選択肢などの場所を示す、Muse の中の目印 */
 export const withoutMarks = (text: string) => text.replace(/\s*\[\[hatch_widget:[^\]\n]*\]\]/g, "").trim();
 
-async function widget(w: Obj, image: FetchImage): Promise<View | undefined> {
+async function widget(w: Obj, image: FetchImage, file: FetchFile): Promise<View | undefined> {
   const data = obj(w.data);
   if (w.kind === "option") {
     // 押すと文字がそのまま発言になる。karakuri の上限を超えるものがあれば、選択肢にしない
@@ -94,11 +96,24 @@ async function widget(w: Obj, image: FetchImage): Promise<View | undefined> {
     const blocks = await Promise.all(images.map(async (i, n) => picture(await image(pathOf(i.path)), names[n]!)));
     return { text: names.map((n) => `画像：${n}`).join("\n"), card: { blocks } };
   }
+  if (w.kind === "file") {
+    const files = [...list(data.files), ...(data.file ? [obj(data.file)] : [])];
+    if (!files.length) return undefined;
+    const names = files.map((f) => str(f.label) || pathOf(f.path).split("/").at(-1) || "ファイル");
+    const blocks = await Promise.all(
+      files.map(async (f, n): Promise<PluginBlock> => {
+        const body = await file(pathOf(f.path));
+        return body === undefined ? lost(names[n]!) : { type: "file", name: names[n]!, ...(str(f.mime) ? { mimeType: str(f.mime) } : {}), data: body };
+      }),
+    );
+    return { text: names.map((n) => `ファイル：${n}`).join("\n"), card: { blocks } };
+  }
   return undefined;
 }
 
+const lost = (name: string): PluginBlock => ({ type: "text", text: `「${name}」は取り寄せられませんでした。Muse アプリで見てください`, style: "muted" });
 const picture = (url: string | undefined, alt: string): PluginBlock =>
-  url ? { type: "image", url, alt } : { type: "text", text: `「${alt}」は取り寄せられませんでした。Muse アプリで見てください`, style: "muted" };
+  url ? { type: "image", url, alt } : lost(alt);
 
 /** いくつかの形を 1 つの発言にまとめる */
 export function merge(views: View[]): View {
@@ -113,14 +128,14 @@ export function merge(views: View[]): View {
 }
 
 /** 承認のほかの型。type は橋が付けた名前 */
-export async function show(type: string, data: unknown, image: FetchImage): Promise<Shown> {
+export async function show(type: string, data: unknown, image: FetchImage, file: FetchFile): Promise<Shown> {
   const payload = obj(obj(data).payload);
   if (isQuiet(type, payload)) return "quiet";
   const notice = noticeOf(type, payload);
   if (notice) return { text: notice, notice: true };
-  if (type === "delta.presentation") return (await widget(payload, image)) ?? "raw";
+  if (type === "delta.presentation") return (await widget(payload, image, file)) ?? "raw";
   if (Array.isArray(payload.widgets) && payload.widgets.length) {
-    const views = await Promise.all(list(payload.widgets).map((w) => widget(w, image)));
+    const views = await Promise.all(list(payload.widgets).map((w) => widget(w, image, file)));
     return views.every((v): v is View => !!v) ? merge(views) : "raw";
   }
   // ほかの Muse とのやりとりに付く札。文字の発言に付いているだけなので、文字だけで足りる
