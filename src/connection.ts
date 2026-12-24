@@ -3,6 +3,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Logger } from "@karakuri/plugin-sdk";
+import type { MuseImage } from "./images.js";
 import type { OddItem } from "./odd.js";
 import type { SpokenBatch, SpokenItem } from "./spoken.js";
 import type { CommandResult, Commands, ToolLink } from "./tools.js";
@@ -32,6 +33,7 @@ export interface ChatRequest {
   /** サイドチャットの UUID。null ならメインチャット */
   chat: string | null;
   text: string;
+  image?: MuseImage;
   /** Muse が起きるのを待つ長さ（秒） */
   holdSeconds: number;
   signal?: AbortSignal;
@@ -48,7 +50,7 @@ export interface MuseTransport {
 
 const IMAGE_WAIT_MS = 60_000;
 const MEASURE_WAIT_MS = 15_000;
-/** 橋が 1 行で受け取れるのは 1 MB まで。登録の上限（256 KB）より十分大きいものは、送らずに断る */
+/** 登録の上限（256 KB）より十分大きいものは、送らずに断る */
 const MAX_COMMANDS_LINE = 512 * 1024;
 const REGISTER_LIMIT = 256 * 1024;
 
@@ -138,7 +140,7 @@ export class MuseConnection implements MuseTransport, ToolLink {
         reject: (e) => (end(), reject(e)),
       });
       req.signal?.addEventListener("abort", cancel, { once: true });
-      this.write({ id, op: "chat", session: req.chat, text: req.text, hold_s: req.holdSeconds });
+      this.write({ id, op: "chat", session: req.chat, text: req.text, ...(req.image ? { image: { mime_type: req.image.mimeType, data_base64: req.image.data } } : {}), hold_s: req.holdSeconds });
     });
   }
 

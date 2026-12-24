@@ -7,7 +7,7 @@ const calls = new Map();
 const LIMIT = Number(process.env.LIMIT ?? 262144);
 out({ event: "state", state: "connecting" });
 out({ event: "state", state: awake ? "connected" : "asleep", muse: "テスト" });
-const go = ({ id, text, session }) => {
+const go = ({ id, text, session, image }) => {
   out({ id, event: "sending" });
   if (text.startsWith("crash")) process.exit(3);
   out({ id, event: "ack" });
@@ -17,6 +17,7 @@ const go = ({ id, text, session }) => {
     calls.set(`c${id}`, (r) => out({ id, event: "done", text: JSON.stringify(r), rewritten: true }));
     return out({ event: "command", call: `c${id}`, name, params: JSON.parse(rest.join(" ") || "{}") });
   }
+  if (image) return out({ id, event: "done", text: `${image.mime_type} ${image.data_base64.length}`, rewritten: true });
   if (text.startsWith("rewrite")) return out({ id, event: "delta", text: "下書き" }), out({ id, event: "done", text: "清書", rewritten: true });
   out({ id, event: "delta", text: "はい、" });
   out({ id, event: "delta", text: `「${text}」` });

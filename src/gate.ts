@@ -23,6 +23,8 @@ interface Utterance {
 
 export interface Claim {
   text: string;
+  /** 通した発言に付いていた画像の URL（data:） */
+  images?: string[];
   /** 話している Bot */
   agentId: string;
 }
@@ -41,6 +43,9 @@ function ownerBody(m: WireMessage): string | undefined {
         : "";
   return OWNER_RE.exec(text)?.[1];
 }
+
+const imagesOf = (m: WireMessage): string[] =>
+  Array.isArray(m.content) ? m.content.flatMap((p: { type?: string; image_url?: { url?: unknown } }) => (p?.type === "image_url" ? [String(p.image_url?.url ?? "")] : [])) : [];
 
 export class OwnerGate {
   /** まだ Muse に送っていない、持ち主の発言（古い順） */
@@ -81,16 +86,18 @@ export class OwnerGate {
 
   private match(sessionId: string, messages: WireMessage[]): Claim | undefined {
     const hits: Utterance[] = [];
+    const images: string[] = [];
     // 返信の途中に足した発言は、続けて並ぶことがある。最後のものが一致し、同じ実行のものだけをまとめる
     for (let i = messages.length - 1; i >= 0 && messages[i]!.role === "user"; i--) {
       const body = ownerBody(messages[i]!);
       const u = body === undefined ? undefined : this.waiting.findLast((w) => w.sessionId === sessionId && !hits.includes(w) && (!hits.length || w.runId === hits[0]!.runId) && same(w.text, body));
       if (!u) break;
       hits.unshift(u);
+      images.unshift(...imagesOf(messages[i]!));
     }
     if (!hits.length) return undefined;
     this.waiting = this.waiting.filter((w) => !hits.includes(w));
-    return { text: hits.map((h) => h.text).join("\n\n"), agentId: hits[0]!.agentId };
+    return { text: hits.map((h) => h.text).join("\n\n"), ...(images.length ? { images } : {}), agentId: hits[0]!.agentId };
   }
 
   private changed(ms: number, signal?: AbortSignal): Promise<void> {

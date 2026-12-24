@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,6 +11,7 @@ import type { MuseChat } from "../src/chats.js";
 import { parseConfig } from "../src/config.js";
 import { MuseConnection, MuseError, type MuseStatus } from "../src/connection.js";
 import { OwnerGate, type WireMessage } from "../src/gate.js";
+import { MAX_IMAGE, toMuseImage } from "../src/images.js";
 import { createMuseServer } from "../src/server.js";
 import { runCommand, SleepCommand } from "../src/sleep-command.js";
 
@@ -280,7 +282,7 @@ describe("モデルとしてのサーバー", () => {
   it("モデルの一覧に、足した会話も出す", async () => {
     const { url } = await serve();
     const r = (await (await fetch(`${url}/models`, { headers: { authorization: `Bearer ${KEY}` } })).json()) as { data: { id: string; capabilities: unknown }[] };
-    expect(r.data[1]!.capabilities).toEqual({ session_affinity_headers: true });
+    expect(r.data[1]!.capabilities).toEqual({ session_affinity_headers: true, vision: true });
     expect(r.data.map((m) => m.id)).toEqual(["muse", "muse-a"]);
   });
 
@@ -326,6 +328,64 @@ describe("モデルとしてのサーバー", () => {
     expect(await (await post([wire("rewrite")])).text()).toContain("清書");
     g.onEvent(started("crash"));
     expect(await (await post([wire("crash")])).text()).toContain("届いたか分かりません");
+  });
+});
+
+/** 圧縮の効かない BMP。大きな写真の代わり */
+const bmp = (side: number) => {
+  const head = Buffer.alloc(54);
+  head.write("BM");
+  head.writeUInt32LE(54 + side * side * 4, 2);
+  head.writeUInt32LE(54, 10);
+  head.writeUInt32LE(40, 14);
+  head.writeInt32LE(side, 18);
+  head.writeInt32LE(side, 22);
+  head.writeUInt16LE(1, 26);
+  head.writeUInt16LE(32, 28);
+  return Buffer.concat([head, randomBytes(side * side * 4)]);
+};
+const dataUrl = (b: Buffer, type = "image/png") => `data:${type};base64,${b.toString("base64")}`;
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+const withImages = (text: string, ...urls: string[]): WireMessage => {
+  const m = wire(text);
+  return { ...m, content: [{ type: "text", text: `${(m.content as { text: string }[])[0]!.text}${urls.map((_, i) => `\n<attachment id="file_${i}" />`).join("")}` }, ...urls.map((url) => ({ type: "image_url", image_url: { url } }))] };
+};
+
+describe("画像を送る", () => {
+  it("通した発言の画像だけを取り出す", async () => {
+    const g = gate();
+    g.onEvent(started("前の"));
+    g.onEvent(started("これは？"));
+    const r = await g.claim("s1", [withImages("前の", "data:old"), { role: "assistant", content: "はい" }, withImages("これは？", "data:new")]);
+    expect(r).toEqual({ text: "これは？", images: ["data:new"], agentId: "muse" });
+  });
+
+  it("受け取れる形ならそのまま、読めなければ undefined", async () => {
+    // 申告された型ではなく、中身で決める
+    expect(await toMuseImage(dataUrl(PNG, "image/jpeg"))).toEqual({ mimeType: "image/png", data: PNG.toString("base64") });
+    expect(await toMuseImage(dataUrl(Buffer.from("<svg/>"), "image/svg+xml"))).toBeUndefined();
+    expect(await toMuseImage("https://example.com/a.png")).toBeUndefined();
+  });
+
+  it.runIf(process.platform === "darwin")("大きすぎるものや対応していない形式は、縮めて JPEG にする", async () => {
+    const r = await toMuseImage(dataUrl(bmp(2400), "image/bmp"));
+    expect(r?.mimeType).toBe("image/jpeg");
+    expect(Buffer.from(r!.data, "base64").length).toBeLessThanOrEqual(MAX_IMAGE);
+  }, 60_000);
+
+  it("橋まで届ける。2 枚以上や読めない画像は、文も送らずに断る", async () => {
+    const { g, c, post } = await serve();
+    await until(() => c.status().state === "connected");
+    const spy = vi.spyOn(c, "chat");
+    g.onEvent(started("これは？"));
+    expect(await (await post([withImages("これは？", dataUrl(PNG))])).text()).toContain(`image/png ${PNG.toString("base64").length}`);
+    expect(spy).toHaveBeenCalledTimes(1);
+    g.onEvent(started("2 枚"));
+    const two = await post([withImages("2 枚", dataUrl(PNG), dataUrl(PNG))]);
+    expect([two.status, await two.text()]).toEqual([400, expect.stringContaining("1 枚")]);
+    g.onEvent(started("壊れた"));
+    expect((await post([withImages("壊れた", dataUrl(Buffer.from("x")))])).status).toBe(400);
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 });
 

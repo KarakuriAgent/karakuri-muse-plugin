@@ -157,8 +157,15 @@ async def main_chat() -> None:
             while True:
                 yield await events.get()
 
+        async def send_image(self, data, mime, chat, *, message):
+            sent.append((data, mime, message, chat))
+            return self.reply(message)
+
         async def send_chat(self, text, chat):
             sent.append((text, chat))
+            return self.reply(text)
+
+        def reply(self, text):
             for e in [
                 event("message.user", "app", content="アプリから"), event("message.assistant", "r0", content="アプリへの返事"),
                 event("message.user", "u1", content=text), event("message.assistant", "r1", content="返事です"),
@@ -175,6 +182,13 @@ async def main_chat() -> None:
     b.handle({"id": 1, "op": "chat", "session": None, "text": "やあ"})
     await asyncio.wait_for(asyncio.gather(*b.jobs.values()), 20)
     assert sent == [("やあ", None)] and out[-1] == {"id": 1, "event": "done", "text": "返事です", "rewritten": False}, out
+    jpeg = {"mime_type": "image/jpeg", "data_base64": "/9j/"}
+    b.handle({"id": 3, "op": "chat", "session": None, "text": "これは？", "image": jpeg})
+    await asyncio.wait_for(asyncio.gather(*b.jobs.values()), 20)
+    assert sent[1:] == [(b"\xff\xd8\xff", "image/jpeg", "これは？", None)] and out[-1]["text"] == "返事です", (sent, out)
+    for bad in ({**jpeg, "mime_type": "image/heic"}, {**jpeg, "data_base64": "?"}, {**jpeg, "data_base64": "AAAA" * 800_000}, {}, "x"):
+        b.handle({"id": 4, "op": "chat", "session": None, "text": "x", "image": bad})
+        assert out[-1]["sent"] == "no" and not b.jobs, out[-1]
     b.handle({"id": 2, "op": "chat", "text": "行き先なし"})
     assert out[-1]["sent"] == "no", out[-1]
 

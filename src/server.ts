@@ -5,8 +5,10 @@ import type { Logger } from "@karakuri/plugin-sdk";
 import type { MuseChat } from "./chats.js";
 import { MuseError, type MuseTransport } from "./connection.js";
 import type { OwnerGate, WireMessage } from "./gate.js";
+import { toMuseImage } from "./images.js";
 
-const MAX_BODY = 32 * 1024 * 1024;
+/** 要求には、会話に残っている前の画像も縮めずに入ってくる */
+const MAX_BODY = 256 * 1024 * 1024;
 export const HOLD_SECONDS = 15 * 60;
 
 export interface ChatTable {
@@ -68,6 +70,13 @@ export function createMuseServer(d: ServerDeps): Server {
     if (ac.signal.aborted) return;
     if (!claim) return refuse(res, 400, "Muse に送るのは、持ち主本人の新しい発言だけです（記憶の更新・要約・予定・ほかの Bot からの依頼は送りません）");
 
+    const [url, ...more] = claim.images ?? [];
+    // 文だけを送ると、画像も届いたように見えるので、送れなければ発言ごと断る
+    if (more.length) return refuse(res, 400, "Muse に送れる画像は、1 回に 1 枚です。この発言は Muse に送っていません");
+    const image = url === undefined ? undefined : await toMuseImage(url);
+    if (ac.signal.aborted) return;
+    if (url !== undefined && !image) return refuse(res, 400, "画像を Muse が受け取れる形にできませんでした。この発言は Muse に送っていません");
+
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
     const id = `chatcmpl-${randomUUID()}`;
     const send = (delta: Record<string, unknown>, finish: string | null = null) =>
@@ -79,6 +88,7 @@ export function createMuseServer(d: ServerDeps): Server {
       const r = await d.muse.chat({
         chat: target.chat,
         text: claim.text,
+        ...(image ? { image } : {}),
         onAck: () => void d.chats.used(target.id, claim.agentId).catch((e) => d.logger.warn("muse chat not saved", { error: String(e) })),
         holdSeconds: HOLD_SECONDS,
         signal: ac.signal,
@@ -109,7 +119,7 @@ export function createMuseServer(d: ServerDeps): Server {
     const path = req.url?.split("?")[0];
     if (req.method === "GET" && path === "/v1/models") {
       res.writeHead(200, { "content-type": "application/json" });
-      return void res.end(JSON.stringify({ object: "list", data: d.chats.list().map((c) => ({ id: c.id, name: c.name, object: "model", owned_by: "muse", context_length: 200_000, capabilities: { session_affinity_headers: true } })) }));
+      return void res.end(JSON.stringify({ object: "list", data: d.chats.list().map((c) => ({ id: c.id, name: c.name, object: "model", owned_by: "muse", context_length: 200_000, capabilities: { session_affinity_headers: true, vision: true } })) }));
     }
     if (req.method !== "POST" || path !== "/v1/chat/completions") return refuse(res, 404, "ありません");
     complete(req, res).catch((e) => {
