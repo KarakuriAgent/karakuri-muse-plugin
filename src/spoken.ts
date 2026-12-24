@@ -39,7 +39,7 @@ const rawSeenKey = (chat: string | null) => `raw:${chat ?? "main"}`;
 const choicesKey = (chat: string | null) => `choices:${chat ?? "main"}`;
 const upgradedKey = (chat: string | null) => `upgraded:${chat ?? "main"}`;
 /** 見直しの版。対応する型を増やして、もう一度見直したいときに上げる */
-const UPGRADE = 6;
+const UPGRADE = 7;
 /** 0.4.0 が出していた文。今は確認のカードで足りる */
 const OLD_NOTE = "ほかの Muse とのやりとりで、確認が要ることがあります。Muse アプリで見てください";
 const APPROVALS = "approvals";

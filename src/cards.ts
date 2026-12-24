@@ -28,13 +28,17 @@ const QUIET = new Set([
   "model_lock.updated", "service.notice", "sessions.updated", "chat.seen", "node.connected", "node.disconnected",
   "peer.contact_updated", "peer.grant_updated", "task.status:pending_init",
   // 確認が起きた・済んだという知らせ。中身は approvals.snapshot で届き、そちらをカードにする
-  "agent.status:needs_approval", "task.status:background_pending_user_confirmation", "task.status:user_confirmed",
+  "agent.status:needs_approval", "task.status:pending_user_confirmation", "task.status:background_pending_user_confirmation", "task.status:user_confirmed",
 ]);
 const MAX_NOTICE = 2_000;
+/** 本体のカードに付けられるファイルの大きさ。橋の MAX_FILE と同じ */
+const MAX_FILE = 10 * 1024 * 1024;
 
 /** 会話に出さなくてよいもの */
 const isQuiet = (type: string, payload: Obj): boolean =>
   QUIET.has(type) ||
+  // フィードの中身が変わったという合図。新しくなったことは edition_published で知らせる
+  (type === "feed.updated" && payload.kind === "units_changed") ||
   // 確認が要るという知らせ。確認そのものはカードで出る
   (type === "peer.activity_added" && payload.kind === "confirm_needed");
 
@@ -53,6 +57,9 @@ function noticeOf(type: string, payload: Obj): string | undefined {
   if (type === "feed.updated" && payload.kind === "edition_published") return `📰 Muse アプリのフィードが新しくなりました${str(payload.local_date) ? `（${str(payload.local_date)}）` : ""}`;
   if (type === "connectors.updated" && payload.status === "connected") return `🔌 ${str(payload.provider) || "サービス"} と連携しました`;
   if (type === "peer.activity_added" && payload.kind === "connected") return "🤝 ほかの Muse とつながりました";
+  // 何を、どちらから送ったかは入っていない
+  if (type === "peer.activity_added" && payload.kind === "file_shared") return "📎 ほかの Muse とファイルを共有しました";
+  if (type === "peer.activity_added" && payload.kind === "link_shared") return "🔗 ほかの Muse とリンクを共有しました";
   return undefined;
 }
 
@@ -96,21 +103,25 @@ async function widget(w: Obj, image: FetchImage, file: FetchFile): Promise<View 
     const blocks = await Promise.all(images.map(async (i, n) => picture(await image(pathOf(i.path)), names[n]!)));
     return { text: names.map((n) => `画像：${n}`).join("\n"), card: { blocks } };
   }
-  if (w.kind === "file") {
-    const files = [...list(data.files), ...(data.file ? [obj(data.file)] : [])];
+  if (w.kind === "file" || w.kind === "video") {
+    const [kind, files] = w.kind === "video" ? ["動画", list(data.videos)] : ["ファイル", [...list(data.files), ...(data.file ? [obj(data.file)] : [])]];
     if (!files.length) return undefined;
-    const names = files.map((f) => str(f.label) || pathOf(f.path).split("/").at(-1) || "ファイル");
+    const names = files.map((f) => str(f.label) || pathOf(f.path).split("/").at(-1) || kind);
     const blocks = await Promise.all(
       files.map(async (f, n): Promise<PluginBlock> => {
+        const size = typeof f.byte_len === "number" ? f.byte_len : 0;
+        if (size > MAX_FILE) return { type: "text", text: `「${names[n]!}」は大きいため（${Math.ceil(size / 1024 / 1024)} MB）、ここには出せません。Muse アプリで見てください`, style: "muted" };
         const body = await file(pathOf(f.path));
-        return body === undefined ? lost(names[n]!) : { type: "file", name: names[n]!, ...(str(f.mime) ? { mimeType: str(f.mime) } : {}), data: body };
+        return body === undefined ? lost(names[n]!) : { type: "file", name: withExtension(names[n]!, pathOf(f.path)), ...(str(f.mime) ? { mimeType: str(f.mime) } : {}), data: body };
       }),
     );
-    return { text: names.map((n) => `ファイル：${n}`).join("\n"), card: { blocks } };
+    return { text: names.map((n) => `${kind}：${n}`).join("\n"), card: { blocks } };
   }
   return undefined;
 }
 
+/** 動画の名前は見出しで、拡張子がない。保存したときに開けるよう、元のファイルのものを足す */
+const withExtension = (name: string, path: string) => (/\.[A-Za-z0-9]{1,8}$/.test(name) ? name : name + (/\.[A-Za-z0-9]{1,8}$/.exec(path)?.[0] ?? ""));
 const lost = (name: string): PluginBlock => ({ type: "text", text: `「${name}」は取り寄せられませんでした。Muse アプリで見てください`, style: "muted" });
 const picture = (url: string | undefined, alt: string): PluginBlock =>
   url ? { type: "image", url, alt } : lost(alt);

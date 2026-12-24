@@ -182,6 +182,27 @@ it("ファイルは保存ボタンで出し、取り寄せられなければ名�
   ]);
 });
 
+it("動画は保存ボタンで出し、大きすぎるものは取り寄せずに名前と大きさだけにする。前に生で出したものは置き換える", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  await r.kv.set("upgraded:main", 6);
+  const video = (seq: number, name: string, byte_len: number) => widget(seq, "video", { videos: [{ label: name, mime: "video/mp4", byte_len, path: `sandbox://workspace/${name}.mp4` }] });
+  const big = video(1, "全員集合", 23_444_484);
+  r.old.push({ id: "old", text: `対応していない型：\`${big.type}\`\n\n\`\`\`json\n${JSON.stringify(big.data, null, 2)}\n\`\`\``, at: "" });
+  await r.s.receive({ chat: null, items: [], last: 2, odd: [video(2, "短い", 1_000)] });
+  expect(r.updated).toEqual([{ botId: "muse", messageId: "old", text: "動画：全員集合", card: { blocks: [{ type: "text", text: expect.stringContaining("23 MB"), style: "muted" }] } }]);
+  expect(r.posted.map((p) => [p.text, p.card?.blocks])).toEqual([["動画：短い", [{ type: "file", name: "短い.mp4", mimeType: "video/mp4", data: "b64:workspace/短い.mp4" }]]]);
+});
+
+it("ほかの Muse との共有はお知らせにし、確認待ちとフィードの中身の変化は出さない", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  const peer = (kind: string) => ({ ...odd(0, { payload: { activity_id: "a", kind } }, "peer.activity_added"), id: kind });
+  const live = [peer("file_shared"), peer("link_shared"), odd(0, { payload: { kind: "units_changed" } }, "feed.updated"), odd(0, { payload: {} }, "task.status:pending_user_confirmation")];
+  await r.s.receive({ chat: null, items: [], last: 0, live });
+  expect(r.posted.map((p) => [p.text, p.notice])).toEqual([["📎 ほかの Muse とファイルを共有しました", true], ["🔗 ほかの Muse とリンクを共有しました", true]]);
+});
+
 it("知らない形の部品と、危ないリンクは、届いたまま出す", async () => {
   const r = rig();
   await r.kv.set("seen:main", 0);
