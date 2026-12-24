@@ -229,7 +229,7 @@ export async function approvalView(a: Approval, image: FetchImage): Promise<View
   const title = titleOf(d);
   return {
     text: `Muse が確認を求めています：${title}`,
-    card: { title, waiting: true, blocks: [...(await details(d, image)), { type: "text", text: "karakuri からは答えられません。Muse アプリで答えてください", style: "muted" }] },
+    card: { title, waiting: true, blocks: [...(await details(d, image)), { type: "markdown", text: "karakuri からは答えられません。[Muse を開いて答える](https://muse.ai/)" }] },
   };
 }
 

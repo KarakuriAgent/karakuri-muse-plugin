@@ -54,7 +54,7 @@ interface OpenChoice {
   choices: string[];
 }
 /** 答えを待っている確認 */
-type OpenApprovals = Record<string, { botId: string; messageId: string; title: string }>;
+type OpenApprovals = Record<string, { botId: string; messageId: string; title: string; /** Muse を開くリンクを付けた */ link?: true }>;
 
 /** 上限で出せなかった */
 class Refused extends Error {
@@ -264,11 +264,18 @@ export class Spoken {
         if (open[a.id]) await settle(a.id, a);
         continue;
       }
+      const shown = open[a.id];
+      if (shown && !shown.link) {
+        // リンクのない版が出したカード
+        await this.d.bots.update({ botId: shown.botId, messageId: shown.messageId, card: (await approvalView(a, this.d.image)).card! });
+        shown.link = true;
+        await this.d.kv.set(APPROVALS, open);
+      }
       const botId = this.d.botId(a.scope) ?? this.d.botId(null);
-      if (open[a.id] || !botId) continue;
+      if (shown || !botId) continue;
       const messageId = await this.post(botId, { ...(await approvalView(a, this.d.image)), id: `approval:${a.id}` }, true);
       if (!messageId) continue;
-      open[a.id] = { botId, messageId, title: approvalTitle(a) };
+      open[a.id] = { botId, messageId, title: approvalTitle(a), link: true };
       await this.d.kv.set(APPROVALS, open);
     }
     if (full) for (const id of Object.keys(open)) if (!items.some((a) => a.id === id)) await settle(id);

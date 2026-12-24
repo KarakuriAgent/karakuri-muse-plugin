@@ -277,7 +277,7 @@ it("確認を 1 度だけ出し、答えが出たら書き換える", async () =
   await snap("side", [ask("a"), ask("b")]);
   expect(r.posted.map((p) => [p.botId, p.text])).toEqual(Array(2).fill(["work", "Muse が確認を求めています：写真を受け取りますか？"]));
   expect(r.posted[0]!.card).toMatchObject({ waiting: true, title: "写真を受け取りますか？" });
-  expect(r.posted[0]!.card!.blocks.map((b) => b.type)).toEqual(["text", "table", "image", "text", "text"]);
+  expect(r.posted[0]!.card!.blocks.map((b) => b.type)).toEqual(["text", "table", "image", "text", "markdown"]);
   await snap(null, [], [ask("a", { status: "approved" })]);
   expect(r.updated.map((u) => [u.messageId, u.text])).toEqual([
     ["m1", "Muse の確認：写真を受け取りますか？（許可しました）"],
@@ -304,6 +304,18 @@ it("返事が終わるのを待っている発言があっても、確認は先�
   release();
   await Promise.all([said, asked]);
   expect(r.texts()).toEqual([expect.stringContaining("ルールを更新"), "発言1"]);
+});
+
+it("待っている確認のうち、前の版が出したカードに、Muse を開くリンクを 1 度だけ付ける", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  await r.kv.set("approvals", { a: { botId: "muse", messageId: "old", title: "更新？" } });
+  const ask = { approval_id: "a", status: "pending", display: { card_title: "更新？" } };
+  const b = { chat: null, items: [], last: 0, live: [odd(0, { payload: { pending_approvals: [ask] } }, "approvals.snapshot")] };
+  await r.s.receive(b);
+  await r.s.receive(b);
+  expect(r.posted).toEqual([]);
+  expect(r.updated).toEqual([{ botId: "muse", messageId: "old", card: { title: "更新？", waiting: true, blocks: [{ type: "markdown", text: expect.stringContaining("(https://muse.ai/)") }] } }]);
 });
 
 it("前の版が生のまま出した発言を、カードに置き換えるか、消す", async () => {
