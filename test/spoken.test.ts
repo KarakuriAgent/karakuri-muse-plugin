@@ -194,13 +194,13 @@ it("動画は保存ボタンで出し、大きすぎるものは取り寄せず�
   expect(r.posted.map((p) => [p.text, p.card?.blocks])).toEqual([["動画：短い", [{ type: "file", name: "短い.mp4", mimeType: "video/mp4", data: "b64:workspace/短い.mp4" }]]]);
 });
 
-it("ほかの Muse との共有はお知らせにし、確認待ちとフィードの中身の変化は出さない", async () => {
+it("ほかの Muse との共有とフィードの中身の変化はお知らせにし、確認待ちは出さない", async () => {
   const r = rig();
   await r.kv.set("seen:main", 0);
   const peer = (kind: string) => ({ ...odd(0, { payload: { activity_id: "a", kind } }, "peer.activity_added"), id: kind });
-  const live = [peer("file_shared"), peer("link_shared"), odd(0, { payload: { kind: "units_changed" } }, "feed.updated"), odd(0, { payload: {} }, "task.status:pending_user_confirmation")];
+  const live = [peer("file_shared"), peer("link_shared"), { ...odd(0, { payload: { kind: "units_changed" } }, "feed.updated"), id: "feed" }, odd(0, { payload: {} }, "task.status:pending_user_confirmation")];
   await r.s.receive({ chat: null, items: [], last: 0, live });
-  expect(r.posted.map((p) => [p.text, p.notice])).toEqual([["📎 ほかの Muse とファイルを共有しました", true], ["🔗 ほかの Muse とリンクを共有しました", true]]);
+  expect(r.posted.map((p) => [p.text, p.notice])).toEqual([["📎 ほかの Muse とファイルを共有しました", true], ["🔗 ほかの Muse とリンクを共有しました", true], ["📰 Muse アプリのフィードの中身が変わりました", true]]);
 });
 
 it("知らない形の部品と、危ないリンクは、届いたまま出す", async () => {

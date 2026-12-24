@@ -37,8 +37,6 @@ const MAX_FILE = 10 * 1024 * 1024;
 /** 会話に出さなくてよいもの */
 const isQuiet = (type: string, payload: Obj): boolean =>
   QUIET.has(type) ||
-  // フィードの中身が変わったという合図。新しくなったことは edition_published で知らせる
-  (type === "feed.updated" && payload.kind === "units_changed") ||
   // 確認が要るという知らせ。確認そのものはカードで出る
   (type === "peer.activity_added" && payload.kind === "confirm_needed");
 
@@ -53,8 +51,9 @@ function noticeOf(type: string, payload: Obj): string | undefined {
     if (payload.status === "running") return `⏱ 定期の作業を始めました：${str(payload.job_id)}`;
     if (payload.status === "succeeded") return `⏱ 定期の作業が終わりました：${str(payload.job_id)}`;
   }
-  // Muse アプリの読み物ができた合図。本文は入っていない
-  if (type === "feed.updated" && payload.kind === "edition_published") return `📰 Muse アプリのフィードが新しくなりました${str(payload.local_date) ? `（${str(payload.local_date)}）` : ""}`;
+  // Muse アプリの読み物ができた・中身が変わった合図。本文は入っていない
+  const feed = type === "feed.updated" && { edition_published: "が新しくなりました", units_changed: "の中身が変わりました" }[str(payload.kind)];
+  if (feed) return `📰 Muse アプリのフィード${feed}${str(payload.local_date) ? `（${str(payload.local_date)}）` : ""}`;
   if (type === "connectors.updated" && payload.status === "connected") return `🔌 ${str(payload.provider) || "サービス"} と連携しました`;
   if (type === "peer.activity_added" && payload.kind === "connected") return "🤝 ほかの Muse とつながりました";
   // 何を、どちらから送ったかは入っていない
