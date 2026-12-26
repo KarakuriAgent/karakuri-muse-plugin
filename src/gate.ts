@@ -17,6 +17,7 @@ interface Utterance {
   agentId: string;
   sessionId: string;
   runId: string;
+  messageId: string;
   text: string;
   at: number;
 }
@@ -27,6 +28,8 @@ export interface Claim {
   images?: string[];
   /** 話している Bot */
   agentId: string;
+  /** karakuri の発言の ID。まとめたときは最後のもの */
+  messageId: string;
 }
 
 /** karakuri がユーザーの発言をモデルに渡す形（core の message-format.ts）。前に記録、後ろに画像の ID が付くことがある */
@@ -67,7 +70,7 @@ export class OwnerGate {
     const text = m.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("");
     if (!text.trim()) return;
     const runId = (event as { runId: string }).runId;
-    this.waiting = [...this.waiting.filter((u) => this.now() - u.at < KEEP_MS), { agentId: agentId ?? "", sessionId: m.sessionId, runId, text, at: this.now() }].slice(-KEEP_MAX);
+    this.waiting = [...this.waiting.filter((u) => this.now() - u.at < KEEP_MS), { agentId: agentId ?? "", sessionId: m.sessionId, runId, messageId: m.id, text, at: this.now() }].slice(-KEEP_MAX);
     for (const f of [...this.listeners]) f();
   }
 
@@ -97,7 +100,7 @@ export class OwnerGate {
     }
     if (!hits.length) return undefined;
     this.waiting = this.waiting.filter((w) => !hits.includes(w));
-    return { text: hits.map((h) => h.text).join("\n\n"), ...(images.length ? { images } : {}), agentId: hits[0]!.agentId };
+    return { text: hits.map((h) => h.text).join("\n\n"), ...(images.length ? { images } : {}), agentId: hits[0]!.agentId, messageId: hits.at(-1)!.messageId };
   }
 
   private changed(ms: number, signal?: AbortSignal): Promise<void> {

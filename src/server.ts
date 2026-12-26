@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Logger } from "@karakuri/plugin-sdk";
 import type { MuseChat } from "./chats.js";
 import { MuseError, type MuseTransport } from "./connection.js";
-import type { OwnerGate, WireMessage } from "./gate.js";
+import type { Claim, OwnerGate, WireMessage } from "./gate.js";
 import { MAX_IMAGES, toMuseImages } from "./images.js";
 
 /** 要求には、会話に残っている前の画像も縮めずに入ってくる */
@@ -23,6 +23,8 @@ export interface ChatTable {
 export interface ServerDeps {
   key: string;
   gate: OwnerGate;
+  /** Muse が受け付けた発言 */
+  sent?(chat: string | null, claim: Claim): Promise<void>;
   muse: MuseTransport;
   chats: ChatTable;
   logger: Logger;
@@ -89,7 +91,10 @@ export function createMuseServer(d: ServerDeps): Server {
         chat: target.chat,
         text: claim.text,
         ...(images.length ? { images } : {}),
-        onAck: () => void d.chats.used(target.id, claim.agentId).catch((e) => d.logger.warn("muse chat not saved", { error: String(e) })),
+        onAck: () => {
+          void d.chats.used(target.id, claim.agentId).catch((e) => d.logger.warn("muse chat not saved", { error: String(e) }));
+          void d.sent?.(target.chat, claim).catch((e) => d.logger.warn("muse message not remembered", { error: String(e) }));
+        },
         holdSeconds: HOLD_SECONDS,
         signal: ac.signal,
         // 返事ではないので、思考の欄に出す

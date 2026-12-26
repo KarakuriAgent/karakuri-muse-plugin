@@ -8,6 +8,8 @@ export interface View {
   choices?: string[];
   /** 発言ではなく、システムのお知らせとして出す。どのチャットにも同じものが届くので、メインチャットの Bot にだけ出す */
   notice?: true;
+  /** お知らせのうち、届いたチャットだけのもの。メインチャットに回さない */
+  here?: true;
 }
 /** quiet は会話に出さないもの、raw は知らないもの（届いたまま出す） */
 export type Shown = View | "quiet" | "raw";
@@ -37,8 +39,10 @@ const MAX_FILE = 350 * 1024 * 1024;
 /** 会話に出さなくてよいもの */
 const isQuiet = (type: string, payload: Obj): boolean =>
   QUIET.has(type) ||
-  // 確認が要るという知らせ。確認そのものはカードで出る
-  (type === "peer.activity_added" && payload.kind === "confirm_needed");
+  // 確認が要るという知らせは、確認そのものがカードで出る。kind が空のものは、中身が何もない
+  (type === "peer.activity_added" && ["confirm_needed", ""].includes(payload.kind as string)) ||
+  // リアクションを外した
+  (type === "reactions.updated" && Array.isArray(payload.reactions) && !payload.reactions.length);
 
 /** 知っておけば足りる出来事。失敗や切断など、ほかの中身は届いたまま出す */
 function noticeOf(type: string, payload: Obj): string | undefined {
@@ -56,9 +60,12 @@ function noticeOf(type: string, payload: Obj): string | undefined {
   if (feed) return `📰 Muse アプリのフィード${feed}${str(payload.local_date) ? `（${str(payload.local_date)}）` : ""}`;
   if (type === "connectors.updated" && payload.status === "connected") return `🔌 ${str(payload.provider) || "サービス"} と連携しました`;
   if (type === "peer.activity_added" && payload.kind === "connected") return "🤝 ほかの Muse とつながりました";
+  // だれからかは入っていない。本文は pairing_launcher のカードで出る
+  if (type === "peer.activity_added" && payload.kind === "invitation_received") return "🤝 つながりの申し込みが届きました";
   // 何を、どちらから送ったかは入っていない
   if (type === "peer.activity_added" && payload.kind === "file_shared") return "📎 ほかの Muse とファイルを共有しました";
   if (type === "peer.activity_added" && payload.kind === "link_shared") return "🔗 ほかの Muse とリンクを共有しました";
+  if (type === "peer.activity_added" && payload.kind === "space_shared") return "🗂 ほかの Muse とスペースを共有しました";
   return undefined;
 }
 
@@ -81,6 +88,9 @@ export function renewChoices(card: PluginCard | undefined): PluginCard | undefin
 /** 選択肢などの場所を示す、Muse の中の目印 */
 export const withoutMarks = (text: string) => text.replace(/\s*\[\[hatch_widget:[^\]\n]*\]\]/g, "").trim();
 
+/** 名前の前後に付く、文字の向きの制御文字を除く */
+const plain = (v: unknown) => str(v).replace(/[\u2066-\u2069]/g, "");
+
 async function widget(w: Obj, image: FetchImage, file: FetchFile): Promise<View | undefined> {
   const data = obj(w.data);
   if (w.kind === "option") {
@@ -95,6 +105,16 @@ async function widget(w: Obj, image: FetchImage, file: FetchFile): Promise<View 
     const label = /^\[([^\]]+)\]\(/.exec(str(data.fallback_text) || str(w.fallback_text))?.[1];
     return { text: label ? `[${label}](<${url}>)` : url };
   }
+  if (w.kind === "shared_space") {
+    const [title, sender] = [plain(data.title), plain(data.sender_name)];
+    return title ? { text: `🗂 スペース「${title}」${sender ? `（${sender}）` : ""}\nMuse アプリで開けます` } : undefined;
+  }
+  if (w.kind === "pairing_launcher") {
+    // つながりの申し込み。答えが出たかは届かないので、返事待ちの印は付けない
+    const [body, url] = [plain(data.body), str(data.invitation_url)];
+    if (data.action !== "accept" || !body || !/^https:\/\/muse\.ai\/[^\s<>]+$/.test(url)) return undefined;
+    return { text: body, card: { title: "つながりの申し込み", blocks: [{ type: "markdown", text: `karakuri からは答えられません。[Muse を開いて確認する](<${url}>)` }] } };
+  }
   if (w.kind === "image") {
     const images = list(data.images);
     if (!images.length) return undefined;
@@ -102,8 +122,8 @@ async function widget(w: Obj, image: FetchImage, file: FetchFile): Promise<View 
     const blocks = await Promise.all(images.map(async (i, n) => picture(await image(pathOf(i.path)), names[n]!)));
     return { text: names.map((n) => `画像：${n}`).join("\n"), card: { blocks } };
   }
-  if (w.kind === "file" || w.kind === "video") {
-    const [kind, files] = w.kind === "video" ? ["動画", list(data.videos)] : ["ファイル", [...list(data.files), ...(data.file ? [obj(data.file)] : [])]];
+  if (w.kind === "file" || w.kind === "video" || w.kind === "audio") {
+    const [kind, files] = w.kind === "video" ? ["動画", list(data.videos)] : w.kind === "audio" ? ["音声", data.audio ? [obj(data.audio)] : []] : ["ファイル", [...list(data.files), ...(data.file ? [obj(data.file)] : [])]];
     if (!files.length) return undefined;
     const names = files.map((f) => str(f.label) || pathOf(f.path).split("/").at(-1) || kind);
     const blocks = await Promise.all(
@@ -119,7 +139,7 @@ async function widget(w: Obj, image: FetchImage, file: FetchFile): Promise<View 
   return undefined;
 }
 
-/** 動画の名前は見出しで、拡張子がない。保存したときに開けるよう、元のファイルのものを足す */
+/** 動画と音声の名前は見出しで、拡張子がない。保存したときに開けるよう、元のファイルのものを足す */
 const withExtension = (name: string, path: string) => (/\.[A-Za-z0-9]{1,8}$/.test(name) ? name : name + (/\.[A-Za-z0-9]{1,8}$/.exec(path)?.[0] ?? ""));
 const lost = (name: string): PluginBlock => ({ type: "text", text: `「${name}」は取り寄せられませんでした。Muse アプリで見てください`, style: "muted" });
 const picture = (url: string | undefined, alt: string): PluginBlock =>
@@ -132,9 +152,18 @@ export function merge(views: View[]): View {
   return {
     text: views.map((v) => v.text).filter(Boolean).join("\n\n"),
     ...(cards.length ? { card: { ...(cards[0]!.title ? { title: cards[0]!.title } : {}), blocks: cards.flatMap((c) => c.blocks), ...(cards.some((c) => c.waiting) ? { waiting: true } : {}) } } : {}),
-    ...(choices.length ? { choices } : {}),
+    // 質問が 2 つ以上なら、どれに答えたか見分けられないので、閉じるのは本体に任せる
+    ...(views.filter((v) => v.choices).length === 1 ? { choices } : {}),
     ...(views.length && views.every((v) => v.notice) ? { notice: true as const } : {}),
   };
+}
+
+const reactionsOf = (payload: Obj) => list(payload.reactions).map((r) => str(r.emoji));
+
+/** 発言に付いたリアクションの今の並び。リアクションの知らせでなければ undefined */
+export function reactionsIn(type: string, data: unknown): string[] | undefined {
+  const payload = obj(obj(data).payload);
+  return type === "reactions.updated" && Array.isArray(payload.reactions) ? reactionsOf(payload).filter(Boolean) : undefined;
 }
 
 /** 承認のほかの型。type は橋が付けた名前 */
@@ -143,6 +172,11 @@ export async function show(type: string, data: unknown, image: FetchImage, file:
   if (isQuiet(type, payload)) return "quiet";
   const notice = noticeOf(type, payload);
   if (notice) return { text: notice, notice: true };
+  // 付いた発言が karakuri にあれば、そちらに付ける（spoken.ts）
+  if (type === "reactions.updated") {
+    const emoji = reactionsOf(payload);
+    if (emoji.length && emoji.every(Boolean)) return { text: `${emoji.join(" ")} リアクションが付きました`.slice(0, MAX_NOTICE), notice: true, here: true };
+  }
   if (type === "delta.presentation") return (await widget(payload, image, file)) ?? "raw";
   if (Array.isArray(payload.widgets) && payload.widgets.length) {
     const views = await Promise.all(list(payload.widgets).map((w) => widget(w, image, file)));

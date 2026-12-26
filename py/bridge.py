@@ -19,7 +19,7 @@
 asleep は、Muse の VM に届かないとき（休んでいる）。SDK が起こす要求を送り、つなぎ直しを続ける。
   → {"op":"watch","chats":[null,"<uuid>"]}      Muse が自分から言ったことを見張る（null はメインチャット）。もう一度送ると見直す
   ← {"event":"spoken","chat":null,"last":123,"items":[{"seq":120,"id":"…","text":"…"}],
-     "odd":[{"seq":121,"id":"…","type":"…","at":0,"shape":{…},"data":{…}}],"users":[{"seq":119,"text":"…"}]}   text が空なら、文字がなくて出せないもの。odd は対応していない型のもの。shape は控え用の形だけ、data は届いたまま。users は持ち主の発言
+     "odd":[{"seq":121,"id":"…","type":"…","at":0,"shape":{…},"data":{…}}],"users":[{"seq":119,"id":"…","text":"…"}]}   text が空なら、文字がなくて出せないもの。odd は対応していない型のもの。shape は控え用の形だけ、data は届いたまま。users は持ち主の発言
      ほかに "live":[…]（形は odd と同じで seq は 0）。履歴に残らず、受信にだけ流れた知らないもの
   → {"id":2,"op":"image","path":"workspace/…"}   Muse の中の画像を読む
   ← {"id":2,"event":"image","url":"data:image/…"}   読めなければ url がなく、error に理由
@@ -274,7 +274,7 @@ def visible(text: str, whole: bool = True) -> str:
 
 def users(events: list) -> list[dict]:
     """持ち主の発言。選択肢に答えたかを見分けるのに使う"""
-    return [{"seq": e["seq"], "text": e["display_text"] if isinstance(e.get("display_text"), str) else ""}
+    return [{"seq": e["seq"], "id": _bare_message_id(e.get("message_id")), "text": e["display_text"] if isinstance(e.get("display_text"), str) else ""}
             for e in events if isinstance(e, dict) and e.get("role") == "user" and type(e.get("seq")) is int]
 
 
@@ -294,7 +294,7 @@ def unseen(strays: list[tuple[str, dict]], events: list, odd: list[dict]) -> lis
             continue
         at, text = e.get("occurred_at_ms"), json.dumps(e)
         out.append({"seq": 0, "id": "live:" + hashlib.sha256(text.encode()).hexdigest()[:16], "type": kind,
-                    "at": at if type(at) in (int, float) else time.time() * 1000, "shape": small_shape(e), "data": e})
+                    "at": at if type(at) in (int, float) else time.time() * 1000, "shape": small_shape(e), "data": e, "message": i})
     return out
 
 

@@ -12,6 +12,8 @@ export interface OddItem {
   shape: unknown;
   /** 届いたままのデータ。会話に出すのに使うだけで、控えには残さない */
   data?: unknown;
+  /** 受信にだけ流れたものが指す、Muse の発言の ID */
+  message?: string | null;
 }
 export interface OddLog {
   /** 型ごとの、これまでの件数と最後に来た時刻 */
@@ -42,7 +44,7 @@ export async function keepOdd(kv: PluginKv, chat: string | null, found: OddItem[
     types.set(f.type, { count: (old?.count ?? 0) + 1, at: Math.max(old?.at ?? 0, at) });
   }
   const seen = new Map<string, number>();
-  const items = [...fresh.map(({ data: _, ...f }) => ({ ...f, chat })).sort((a, b) => b.seq - a.seq), ...log.items].filter((i) => {
+  const items = [...fresh.map(({ data: _, message: _m, ...f }) => ({ ...f, chat })).sort((a, b) => b.seq - a.seq), ...log.items].filter((i) => {
     const n = (seen.get(i.type) ?? 0) + 1;
     seen.set(i.type, n);
     return n <= MAX_PER_TYPE;

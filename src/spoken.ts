@@ -1,7 +1,7 @@
 // Muse から届いたものを、そのチャットで話している Bot の発言として karakuri の会話に出す
 import { createHash } from "node:crypto";
 import type { Logger, PluginBotsFacade, PluginKv, PluginPostResult } from "@karakuri/plugin-sdk";
-import { type Approval, approvalsIn, approvalTitle, approvalView, closedChoices, cutApprovals, renewChoices, withoutMarks, type FetchFile, type FetchImage, merge, settledView, show, type View } from "./cards.js";
+import { type Approval, approvalsIn, approvalTitle, approvalView, closedChoices, cutApprovals, reactionsIn, renewChoices, withoutMarks, type FetchFile, type FetchImage, merge, settledView, show, type View } from "./cards.js";
 import { keepOdd, type OddItem } from "./odd.js";
 
 export interface SpokenItem {
@@ -21,7 +21,19 @@ export interface SpokenBatch {
   /** 履歴に残らず、受信にだけ流れたもの */
   live?: OddItem[];
   /** 持ち主の発言。選択肢に答えたかを見分けるのに使う */
-  users?: { seq: number; text: string }[];
+  users?: User[];
+}
+
+interface User {
+  seq: number;
+  id?: string | null;
+  text: string;
+}
+/** Muse に送った、karakuri の発言。中身は残さず、見分ける印だけを持つ */
+interface Sent {
+  hash: string;
+  botId: string;
+  messageId: string;
 }
 
 const RETRY_MS = 10 * 60_000;
@@ -37,9 +49,12 @@ const REASON = {
 const seenKey = (chat: string | null) => `seen:${chat ?? "main"}`;
 const rawSeenKey = (chat: string | null) => `raw:${chat ?? "main"}`;
 const choicesKey = (chat: string | null) => `choices:${chat ?? "main"}`;
+const sentKey = (chat: string | null) => `sent:${chat ?? "main"}`;
+const MAX_SENT = 200;
+const hashOf = (text: string) => createHash("sha256").update(text.trim()).digest("hex").slice(0, 16);
 const upgradedKey = (chat: string | null) => `upgraded:${chat ?? "main"}`;
 /** 見直しの版。対応する型を増やして、もう一度見直したいときに上げる */
-const UPGRADE = 8;
+const UPGRADE = 9;
 /** 0.4.0 が出していた文。今は確認のカードで足りる */
 const OLD_NOTE = "ほかの Muse とのやりとりで、確認が要ることがあります。Muse アプリで見てください";
 const APPROVALS = "approvals";
@@ -52,6 +67,8 @@ interface OpenChoice {
   botId: string;
   messageId: string;
   choices: string[];
+  /** 質問の文。引用つきの答えが、どれへのものかを見分ける */
+  text?: string;
 }
 /** 答えを待っている確認 */
 type OpenApprovals = Record<string, { botId: string; messageId: string; title: string; /** Muse を開くリンクを付けた */ link?: true }>;
@@ -82,7 +99,7 @@ export interface SpokenDeps {
   logger: Logger;
   /** そのチャットで話している Bot。まだいなければ undefined */
   botId(chat: string | null): string | undefined;
-  bots: Pick<PluginBotsFacade, "post" | "update" | "remove" | "posted">;
+  bots: Pick<PluginBotsFacade, "post" | "update" | "remove" | "react" | "posted">;
   image: FetchImage;
   file: FetchFile;
   /** 出せなかった分を、もう一度橋に尋ねる */
@@ -96,6 +113,7 @@ export class Spoken {
   private queue: Promise<void> = Promise.resolve();
   /** 確認は、発言とは別の列で出す。発言は返事が終わるまで待たされ、その返事は確認の答えを待っていることがある */
   private asking: Promise<void> = Promise.resolve();
+  private sending: Promise<void> = Promise.resolve();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private liveTimer: ReturnType<typeof setTimeout> | undefined;
   private live: { chat: string | null; text: string }[] = [];
@@ -120,6 +138,28 @@ export class Spoken {
       .catch((e) => this.failed(b.chat, e));
     await this.queue;
     await this.asking;
+  }
+
+  /** Muse が受け付けた発言を覚える。リアクションが付いたときに、どの発言かを見分けるのに使う */
+  sent(chat: string | null, m: { text: string; botId: string; messageId: string }): Promise<void> {
+    return (this.sending = this.sending
+      .catch(() => {})
+      .then(async () => {
+        const old = (await this.d.kv.get<Sent[]>(sentKey(chat))) ?? [];
+        await this.d.kv.set(sentKey(chat), [...old, { hash: hashOf(m.text), botId: m.botId, messageId: m.messageId }].slice(-MAX_SENT));
+      }));
+  }
+
+  /** リアクションを、karakuri の同じ発言に付ける。見つからなければ false */
+  private async react(chat: string | null, message: string | null | undefined, users: User[], reactions: string[]): Promise<boolean> {
+    const at = message ? users.findIndex((u) => u.id === message) : -1;
+    if (at < 0) return false;
+    await this.sending.catch(() => {});
+    const { text } = users[at]!;
+    // 同じ文が何度もあれば、後ろから数えて同じ順番のもの
+    const later = users.slice(at + 1).filter((u) => u.text.trim() === text.trim()).length;
+    const m = ((await this.d.kv.get<Sent[]>(sentKey(chat))) ?? []).filter((x) => x.hash === hashOf(text)).at(-1 - later);
+    return !!m && this.d.bots.react(m.botId, m.messageId, reactions);
   }
 
   private ask(a: { full: boolean; items: Approval[] }): Promise<void> {
@@ -154,6 +194,8 @@ export class Spoken {
     const cards: Post[] = [];
     for (const o of live) {
       if (approvalsIn(o.type, o.data)) continue; // receive が別の列に回した
+      const reactions = reactionsIn(o.type, o.data);
+      if (reactions && (await this.react(b.chat, o.message, b.users ?? [], reactions).catch((e) => void this.d.logger.warn("muse reaction not shown", { error: String(e) })))) continue;
       const view = await show(o.type, o.data, this.d.image, this.d.file);
       if (typeof view === "object" && view.notice) {
         await this.notice(b.chat, { ...view, id: `notice:${o.id}` });
@@ -172,7 +214,7 @@ export class Spoken {
       for (const p of [...cards, ...(await this.toPosts(b.items.filter((x) => x.seq > seen), odd, b.chat))]) {
         if (this.stopped) return;
         const messageId = await this.post(botId, p);
-        if (messageId && p.choices) await this.openChoice(b.chat, { seq: p.seq || b.last, botId, messageId, choices: p.choices });
+        if (messageId && p.choices) await this.openChoice(b.chat, { seq: p.seq || b.last, botId, messageId, choices: p.choices, text: p.text });
         if (p.seq > rawSeen) await this.d.kv.set(rawKey, p.seq);
         if (p.seq > seen) await this.d.kv.set(key, p.seq);
       }
@@ -186,7 +228,7 @@ export class Spoken {
 
   /** どのチャットの受信にも同じものが来るので、1 度だけ出す。出せなくても、発言は止めない */
   private async notice(chat: string | null, v: View & { id: string }): Promise<void> {
-    const botId = this.d.botId(null) ?? this.d.botId(chat);
+    const botId = v.here ? this.d.botId(chat) : (this.d.botId(null) ?? this.d.botId(chat));
     if (!botId) return;
     await this.post(botId, v).catch((e) => this.d.logger.warn("muse notice not shown", { reason: e instanceof Refused ? e.reason : String(e) }));
   }
@@ -235,16 +277,27 @@ export class Spoken {
     await this.d.kv.set(choicesKey(chat), [...((await this.d.kv.get<OpenChoice[]>(choicesKey(chat))) ?? []), c].slice(-20));
   }
 
-  /** 後から持ち主が何か言っていたら、その選択肢は終わり（Muse アプリで答えたときも） */
-  private async closeChoices(chat: string | null, users: { seq: number; text: string }[]): Promise<void> {
+  /** 後から持ち主が選択肢の文字を言っていたら、その質問だけを終える。ほかのことを言っていたら、すべて終える（Muse アプリで答えたときも） */
+  private async closeChoices(chat: string | null, users: User[]): Promise<void> {
     const open = (await this.d.kv.get<OpenChoice[]>(choicesKey(chat))) ?? [];
-    const left: OpenChoice[] = [];
-    for (const c of open) {
-      const after = users.filter((u) => u.seq > c.seq);
-      if (!after.length) left.push(c);
-      else await this.d.bots.update({ botId: c.botId, messageId: c.messageId, card: closedChoices(c.choices, answerIn(c.choices, after)) });
+    let left = open;
+    const close = async (c: OpenChoice, answer?: string) => {
+      left = left.filter((x) => x !== c);
+      await this.d.bots.update({ botId: c.botId, messageId: c.messageId, card: closedChoices(c.choices, answer) });
+    };
+    for (const u of [...users].sort((x, y) => x.seq - y.seq)) {
+      const asked = left.filter((c) => c.seq < u.seq);
+      if (!asked.length) continue;
+      const { quote, answer } = answerOf(u.text);
+      const fits = asked.filter((c) => c.choices.includes(answer));
+      const hit = (quote && fits.findLast((c) => c.text && oneLine(c.text).startsWith(quote))) || fits.at(-1);
+      if (hit) await close(hit, answer);
+      // 引用があるのに合うものがなければ、もう閉じた質問への答え
+      else if (!quote) for (const c of asked) await close(c);
     }
-    if (left.length !== open.length) await this.d.kv.set(choicesKey(chat), left);
+    // 同じ履歴がまた届くので、見終えた発言を次に数えない
+    const last = Math.max(0, ...users.map((u) => u.seq));
+    if (open.some((c) => c.seq < last)) await this.d.kv.set(choicesKey(chat), left.map((c) => ({ ...c, seq: Math.max(c.seq, last) })));
   }
 
   // ── 確認 ──────────────────────────────
@@ -336,7 +389,7 @@ export class Spoken {
         if (v === "quiet") continue;
         if (v !== "raw" && v.notice) {
           // メインチャットの Bot の会話にも同じものがある
-          if ((this.d.botId(null) ?? botId) === botId) views.push(v);
+          if (v.here || (this.d.botId(null) ?? botId) === botId) views.push(v);
           continue;
         }
         if (v === "raw") {
@@ -413,7 +466,7 @@ export class Spoken {
 
   async forget(chat: string | null): Promise<void> {
     await this.queue;
-    for (const key of [seenKey, rawSeenKey, choicesKey, upgradedKey]) await this.d.kv.delete(key(chat));
+    for (const key of [seenKey, rawSeenKey, choicesKey, sentKey, upgradedKey]) await this.d.kv.delete(key(chat));
     this.live = this.live.filter((l) => l.chat !== chat);
     this.problems.delete(chat);
   }
@@ -423,6 +476,13 @@ export class Spoken {
     clearTimeout(this.timer);
     clearTimeout(this.liveTimer);
   }
+}
+
+const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
+/** ほかにも選択肢があるとき、karakuri は答えの前に質問を引用する（「> 質問」、空行、答え） */
+function answerOf(text: string): { quote?: string; answer: string } {
+  const m = /^> ([^\n]+)\n+([^]+)$/.exec(text.trim());
+  return m ? { quote: m[1]!.replace(/…$/, "").trim(), answer: m[2]!.trim() } : { answer: text.trim() };
 }
 
 /** 選択肢の後の最初の発言が、選択肢のどれかならそれ */

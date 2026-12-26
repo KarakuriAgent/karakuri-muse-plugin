@@ -209,15 +209,19 @@ SDK の状態は `~/.karakuri/plugin-data/muse/gadget/` に、本人だけが読
 | 同じく `image` | SDK の説明書にある `GET /fs/raw/<path>` で橋が読み（`/media/raw/` は機器には 403）、`data:` の URL で出す。`workspace/` の下だけを読み、型は中身の先頭で見分ける。1.45 MB まで |
 | 同じく `file` | 画像と同じ口で橋が読み、本体の部品 `file`（保存ボタン）で出す。本体に上限はないが、橋からは 1 行の base64 で渡すので、Node の文字列の限界（約 512 MB）に収まる 350 MB までにする。待つのは 10 分まで、60 秒続きが来なければやめる |
 | 同じく `video`（`data.videos[]`） | `file` と同じ。`byte_len` が 350 MB を超えるものは取り寄せず、名前と大きさだけを出す（2026-12-24 に届いた実物は 10 秒で 23 MB） |
+| 同じく `audio`（`data.audio`） | `file` と同じ。名前に拡張子がないので、元のファイルのものを足す |
 | 同じく `external_link` | リンクの文字 |
+| 同じく `shared_space` | スペースの名前と送り主の文字。サムネイルは `workspace/` の外にあるので取り寄せない |
+| 同じく `pairing_launcher`（`action` が `accept`） | つながりの申し込み。本文と、`invitation_url`（`https://muse.ai/` のものだけ）を開くリンクのカード。答えが出たかは分からないので `waiting` は付けない。ほかの `action` は JSON のまま出す |
 | `approvals.snapshot`（受信だけ。つなぐたびに、最近の分も含めて届く） | `pending_approvals` を 1 件ずつカードにする。`recent_approvals` に移ったら結果に書き換え、どちらにもなければ「もう待っていません」にする |
-| `goal.updated`（目標が `active`）、`tasks.updated`（`runs` の `running` と `succeeded`）、`feed.updated`（`edition_published`・`units_changed`）、`connectors.updated`（`connected`）、`peer.activity_added`（`connected`・`file_shared`・`link_shared`） | 1〜2 行の**お知らせ**（`rt.bots.post` の `notice`）。新着と通知の対象にしない。どのチャットの受信にも同じものが来るので、メインチャットの Bot に 1 度だけ出す（いなければ、届いたチャットの Bot）。失敗や切断など、ほかの状態は JSON のまま出す |
-| `display_tag` だけが付いた発言、`model_lock.updated`、`service.notice`、`peer.contact_updated`、`peer.grant_updated`、`peer.activity_added`（`confirm_needed`）、`sessions.updated`、`chat.seen`、`node.connected`・`node.disconnected`、`task.status` の `pending_init`・`user_confirmed`・`pending_user_confirmation`・`background_pending_user_confirmation`、`agent.status` の `needs_approval` | 会話には出さず、数えるだけ |
+| `goal.updated`（目標が `active`）、`tasks.updated`（`runs` の `running` と `succeeded`）、`feed.updated`（`edition_published`・`units_changed`）、`connectors.updated`（`connected`）、`peer.activity_added`（`connected`・`file_shared`・`link_shared`・`space_shared`・`invitation_received`） | 1〜2 行の**お知らせ**（`rt.bots.post` の `notice`）。新着と通知の対象にしない。どのチャットの受信にも同じものが来るので、メインチャットの Bot に 1 度だけ出す（いなければ、届いたチャットの Bot）。失敗や切断など、ほかの状態は JSON のまま出す |
+| `reactions.updated` | karakuri から送った発言に付いたものなら、その発言のリアクションを同じ並びに入れ替える（`rt.bots.react`）。履歴の持ち主の発言と、送ったときに控えた本文のハッシュで見分ける。Muse アプリから送った発言など、見つからなければ、届いたチャットの Bot に**お知らせ**で出す（空なら出さない） |
+| `display_tag` だけが付いた発言、`model_lock.updated`、`service.notice`、`peer.contact_updated`、`peer.grant_updated`、`peer.activity_added`（`confirm_needed`、中身のない空の `kind`）、`sessions.updated`、`chat.seen`、`node.connected`・`node.disconnected`、`task.status` の `pending_init`・`user_confirmed`・`pending_user_confirmation`・`background_pending_user_confirmation`、`agent.status` の `needs_approval` | 会話には出さず、数えるだけ |
 | それ以外 | **届いたデータを JSON のまま出す。** 黙って落とすと、うまくいっていないことに気づけないため |
 
 - 発言に文字もあれば、カードはその発言に付ける
 - 選択肢の場所を示す目印（`[[hatch_widget:…]]`）は、橋で本文から除く。返事は少しずつ届くので、目印になりうる末尾は、続きが届くまで流さない
-- 選択肢は、後から持ち主が何か言ったら終わりにする。karakuri で答えた分は本体が閉じる。履歴の持ち主の発言で見分けるので、Muse アプリで答えたときも分かる
+- 選択肢は、後から持ち主が選択肢の文字を言ったら、その質問だけを終わりにする。ほかのことを言ったら、すべて終わりにする。karakuri で答えた分は本体が閉じ、ほかにも待っている質問があれば、答えの前に質問を引用して送る（`> 質問`）。その引用で、どれへの答えかを見分ける。履歴の持ち主の発言で見分けるので、Muse アプリで答えたときも分かる
 - **確認は、返事の途中でも出す**（`rt.bots.post` の `now`）。本体は Bot の返事が終わるまで発言を待たせるが、その返事が確認の答えを待っていることがあるため。同じ理由で、ほかの発言とは別の列で処理する
 - **確認に karakuri から答えることはできない。** SDK に口がなく、機器に許されているかも分からない。推測で要求を送ることはしない。代わりに、カードに muse.ai を開くリンクを付ける（2026-12-24 の SDK の最新版にも口はなかった）
 - 確認の知らせは、どのチャットの受信にも同じものが来る。`scope.session_scope_id` のチャットの Bot に 1 度だけ出し、どのチャットか分からなければメインチャットに出す

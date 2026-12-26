@@ -44,7 +44,7 @@ describe("持ち主の発言だけを通す", () => {
   it("イベントと一致した本文だけを、1 回だけ返す", async () => {
     const g = gate();
     g.onEvent(started("こんにちは"));
-    expect(await g.claim("s1", [{ role: "system", content: "指示" }, wire("こんにちは")])).toEqual({ text: "こんにちは", agentId: "muse" });
+    expect(await g.claim("s1", [{ role: "system", content: "指示" }, wire("こんにちは")])).toEqual({ text: "こんにちは", agentId: "muse", messageId: expect.stringMatching(/^msg/) });
     expect(await g.claim("s1", [wire("こんにちは")])).toBeUndefined();
   });
 
@@ -101,7 +101,7 @@ describe("持ち主の発言だけを通す", () => {
     g.onEvent(started("止めた発言", { run: "r0" }));
     g.onEvent(started("最初", { run: "r1" }));
     g.onEvent(injected("追加", "r1"));
-    expect(await g.claim("s1", [wire("止めた発言"), wire("最初"), wire("追加")])).toEqual({ text: "最初\n\n追加", agentId: "muse" });
+    expect(await g.claim("s1", [wire("止めた発言"), wire("最初"), wire("追加")])).toEqual({ text: "最初\n\n追加", agentId: "muse", messageId: expect.stringMatching(/^msg/) });
   });
 
   it("最初からにしたら、残った発言は捨てる", async () => {
@@ -357,7 +357,7 @@ describe("画像を送る", () => {
     g.onEvent(started("前の"));
     g.onEvent(started("これは？"));
     const r = await g.claim("s1", [withImages("前の", "data:old"), { role: "assistant", content: "はい" }, withImages("これは？", "data:new")]);
-    expect(r).toEqual({ text: "これは？", images: ["data:new"], agentId: "muse" });
+    expect(r).toEqual({ text: "これは？", images: ["data:new"], agentId: "muse", messageId: expect.stringMatching(/^msg/) });
   });
 
   it("受け取れる形ならそのまま、読めなければ undefined", async () => {

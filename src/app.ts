@@ -182,6 +182,7 @@ export class MuseApp {
     const server = createMuseServer({
       key: this.key,
       gate: this.gate,
+      sent: async (chat, c) => this.spoken?.sent(chat, { text: c.text, botId: c.agentId, messageId: c.messageId }),
       muse: connection,
       chats: {
         list: () => this.chats.list(),

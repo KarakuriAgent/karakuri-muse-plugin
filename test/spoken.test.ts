@@ -21,15 +21,17 @@ function rig() {
   const bots = new Map<string | null, string>([[null, "muse"], ["side", "work"]]);
   const updated: PluginPostUpdate[] = [];
   const removed: string[] = [];
+  const reacted: unknown[] = [];
   const old: Awaited<ReturnType<PluginBotsFacade["posted"]>>["messages"] = [];
   const bots_ = {
     post: async (i: PluginPostInput) => (await hold(i), answer.accepted ? (posted.push(i), { ...answer, messageId: `m${posted.length}` }) : answer),
     update: async (u: PluginPostUpdate) => (updated.push(u), true),
+    react: async (...a: unknown[]) => (reacted.push(a), true),
     remove: async (_b: string, id: string) => (removed.push(id), true),
     posted: async () => ({ messages: old }),
   };
   const s = new Spoken({ kv, logger: silent, botId: (chat) => bots.get(chat), retry: () => retries++, onChange() {}, retryMs: 1, liveMs: 20, bots: bots_, image: async (p) => (p.includes("lost") ? undefined : `data:image/png;base64,${p}`), file: async (p) => (p.includes("lost") ? undefined : `b64:${p}`) });
-  return { s, kv, bots, posted, updated, removed, old, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries, hold: (f: typeof hold) => (hold = f) };
+  return { s, kv, bots, reacted, posted, updated, removed, old, texts: () => posted.map((p) => p.text), answer: (a: PluginPostResult) => (answer = a), retries: () => retries, hold: (f: typeof hold) => (hold = f) };
 }
 const item = (seq: number) => ({ seq, id: `id${seq}`, text: `発言${seq}` });
 
@@ -204,6 +206,45 @@ it("ほかの Muse との共有とフィードの中身の変化はお知らせ�
   expect(r.posted.map((p) => [p.text, p.notice])).toEqual([["📎 ほかの Muse とファイルを共有しました", true], ["🔗 ほかの Muse とリンクを共有しました", true], ["📰 Muse アプリのフィードの中身が変わりました", true]]);
 });
 
+it("スペース・つながりの申し込み・音声・リアクションを出し、中身のない知らせは出さない。前に生で出したものも直す", async () => {
+  const r = rig();
+  const raw = (o: { type: string; data?: unknown }) => `対応していない型：\`${o.type}\`\n\n\`\`\`json\n${JSON.stringify(o.data, null, 2)}\n\`\`\``;
+  const peer = (kind: string) => ({ ...odd(0, { payload: { activity_id: "a", kind } }, "peer.activity_added"), id: `peer:${kind}` });
+  const react = (...emoji: string[]) => ({ ...odd(0, { payload: { reactions: emoji.map((e) => ({ emoji: e })) } }, "reactions.updated"), id: `react:${emoji.join()}` });
+  const space = widget(1, "shared_space", { title: "おすすめの本", sender_name: "たろう" });
+  const invite = (seq: number, url: string) => widget(seq, "pairing_launcher", { action: "accept", body: "\u2068持ち主\u2069さん、申し込みです", invitation_url: url });
+  const audio = widget(3, "audio", { audio: { label: "週次", mime: "audio/mpeg", byte_len: 10, path: "sandbox://workspace/w.mp3" } });
+  const good = invite(2, "https://muse.ai/peer/accept#x");
+  const file = { type: "file", name: "週次.mp3", mimeType: "audio/mpeg", data: "b64:workspace/w.mp3" };
+  const card = { title: "つながりの申し込み", blocks: [{ type: "markdown", text: expect.stringContaining("(<https://muse.ai/peer/accept#x>)") }] };
+
+  await r.kv.set("seen:side", 0);
+  await r.kv.set("upgraded:side", 8);
+  r.old.push(
+    { id: "empty", text: [peer(""), peer("")].map(raw).join("\n\n"), at: "" },
+    { id: "space", text: [peer("space_shared"), peer("invitation_received")].map(raw).join("\n\n"), at: "" },
+    { id: "react", text: raw(react("😂")), at: "" },
+    { id: "invite", text: raw(good), at: "" },
+    { id: "audio", text: raw(audio), at: "" },
+  );
+  await r.s.receive({ chat: "side", items: [], last: 4, odd: [space, good, audio, invite(4, "https://evil.example/")], live: [peer(""), peer("invitation_received"), peer("space_shared"), react("😂", "👍"), react()] });
+  expect(r.removed).toEqual(["empty", "space"]);
+  expect(r.updated).toEqual([
+    { botId: "work", messageId: "react", text: "😂 リアクションが付きました", card: null, notice: true },
+    { botId: "work", messageId: "invite", text: "持ち主さん、申し込みです", card },
+    { botId: "work", messageId: "audio", text: "音声：週次", card: { blocks: [file] } },
+  ]);
+  expect(r.posted.map((p) => [p.botId, p.text, p.card?.blocks, p.notice])).toEqual([
+    ["muse", "🤝 つながりの申し込みが届きました", undefined, true],
+    ["muse", "🗂 ほかの Muse とスペースを共有しました", undefined, true],
+    ["work", "😂 👍 リアクションが付きました", undefined, true],
+    ["work", "🗂 スペース「おすすめの本」（たろう）\nMuse アプリで開けます", undefined, undefined],
+    ["work", "持ち主さん、申し込みです", card.blocks, undefined],
+    ["work", "音声：週次", [file], undefined],
+    ["work", expect.stringMatching(/^対応していない型[^]*evil/), undefined, undefined],
+  ]);
+});
+
 it("知らない形の部品と、危ないリンクは、届いたまま出す", async () => {
   const r = rig();
   await r.kv.set("seen:main", 0);
@@ -261,6 +302,34 @@ it("選択肢の後に持ち主が何か言ったら、ボタンを外す", asyn
   expect(r.updated).toEqual([{ botId: "muse", messageId: "m1", card: closedChoices(["はい", "いいえ"], "はい") }]);
   await r.s.receive({ chat: null, items: [], last: 5, users: [{ seq: 4, text: "はい" }] });
   expect(r.updated).toHaveLength(1);
+});
+
+it("選択肢がいくつもあれば、答えた質問だけを閉じる。ほかのことを言ったら、すべて閉じる", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  const ask = (seq: number, ...options: string[]) => widget(seq, "option", { options });
+  await r.s.receive({ chat: null, items: [{ ...item(1), text: "ランキングに\n参加する？" }, { ...item(2), text: "リストは？" }, { ...item(3), text: "次は？" }], last: 3, odd: [ask(1, "する", "しない"), ask(2, "見る", "しない"), ask(3, "はい")] });
+  const users = [{ seq: 4, text: "> ランキングに 参加する？\n\nしない" }];
+  await r.s.receive({ chat: null, items: [], last: 4, users });
+  expect(r.updated).toEqual([{ botId: "muse", messageId: "m1", card: closedChoices(["する", "しない"], "しない") }]);
+  users.push({ seq: 5, text: "見る" });
+  await r.s.receive({ chat: null, items: [], last: 5, users });
+  expect(r.updated.slice(1)).toEqual([{ botId: "muse", messageId: "m2", card: closedChoices(["見る", "しない"], "見る") }]);
+  users.push({ seq: 6, text: "やっぱりいい" });
+  await r.s.receive({ chat: null, items: [], last: 6, users });
+  expect(r.updated.slice(2)).toEqual([{ botId: "muse", messageId: "m3", card: closedChoices(["はい"]) }]);
+});
+
+it("リアクションは karakuri の同じ発言に付け外しし、見つからなければお知らせにする", async () => {
+  const r = rig();
+  await r.kv.set("seen:main", 0);
+  for (const [messageId, text] of [["k1", "うん"], ["k2", "話しすぎ"], ["k3", "うん"]] as const) await r.s.sent(null, { text, botId: "muse", messageId });
+  const users = [{ seq: 1, id: "u1", text: "うん" }, { seq: 2, id: "u2", text: "話しすぎ" }, { seq: 3, id: "u3", text: "うん" }, { seq: 4, id: "u4", text: "アプリから" }];
+  const react = (n: number, message: string, ...emoji: string[]) => ({ ...odd(0, { payload: { reactions: emoji.map((e) => ({ emoji: e })) } }, "reactions.updated"), id: `r${n}`, message });
+  await r.s.receive({ chat: null, items: [], last: 4, users, live: [react(1, "u1", "👍"), react(2, "u2", "😂"), react(3, "u2"), react(4, "u4", "🎉"), react(5, "none", "👀")] });
+  expect(r.reacted).toEqual([["muse", "k1", ["👍"]], ["muse", "k2", ["😂"]], ["muse", "k2", []]]);
+  expect(r.posted.map((p) => [p.text, p.notice])).toEqual([["🎉 リアクションが付きました", true], ["👀 リアクションが付きました", true]]);
+  expect(JSON.stringify(await r.kv.list("sent:"))).not.toContain("話しすぎ");
 });
 
 it("確認を 1 度だけ出し、答えが出たら書き換える", async () => {

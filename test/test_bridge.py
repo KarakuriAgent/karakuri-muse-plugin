@@ -54,7 +54,7 @@ assert [(o["seq"], o["type"]) for o in odd] == [(16, "message+choices"), (18, "m
 tag = row(19, "assistant", "p11", "p11", "p11")
 tag["payload"]["metadata"]["display_tag"] = {"action": {"connection": {"x": 1}}}
 assert spoken([tag], NOW)[2] == []
-assert users([*rows, {"role": "user"}]) == [{"seq": 1, "text": "x"}, {"seq": 3, "text": "x"}]
+assert [(u["seq"], u["text"]) for u in users([*rows, {"role": "user"}])] == [(1, "x"), (3, "x")] and all(u["id"] for u in users(rows))
 assert [image_type(b) for b in (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"RIFF0000WEBP", b"<svg")] == ["image/png", "image/jpeg", "image/webp", None]
 big = {**picture, "blob": {f"k{i}": {f"j{n}": {"x": 1} for n in range(40)} for i in range(40)}}
 o = spoken([big], NOW)[2][0]
