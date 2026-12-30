@@ -47,23 +47,29 @@ it("最初はこれまでの分を出さず、その後の分を順に 1 度だ�
   expect(r.posted).toHaveLength(2);
 });
 
-it("Muse が履歴を作り直して番号が小さくなったら、残っている分のうち Muse から話しかけてきたものを出し直す", async () => {
+it("Muse が履歴を作り直して番号が小さくなったら、残っている分を出し直す", async () => {
   const r = rig();
   await r.s.receive({ chat: null, items: [], last: 7_000 });
   await r.s.receive({ chat: null, items: [item(7_001)], last: 7_001 });
-  // 作り直した後。持ち主の発言と返事、対応していない型は出し直さない
+  // 作り直した後。Muse アプリでのやりとりも出す。karakuri から送った発言と、対応していない型は出し直さない
   await r.s.receive({
     chat: null,
-    items: [{ seq: 5, id: "u5", user: true, text: "前に送った" }, { seq: 6, id: "r6", to: "u5", text: "返事" }, item(8)],
+    items: [
+      { seq: 3, id: "k3", ref: "k3", user: true, text: "karakuri から" },
+      { seq: 4, id: "r4", ref: "r4", to: "k3", text: "流した返事" },
+      { seq: 5, id: "u5", ref: "u5", user: true, app: true, text: "アプリから" },
+      { seq: 6, id: "r6", ref: "r6", to: "u5", app: true, text: "返事" },
+      item(8),
+    ],
     last: 9,
     odd: [odd(7)],
   });
-  expect(r.texts()).toEqual(["発言7001", "発言8"]);
+  expect(r.texts()).toEqual(["発言7001", "アプリから", "返事", "発言8"]);
   expect(await r.kv.get("seen:main")).toBe(9);
   expect(await r.kv.get("raw:main")).toBe(9);
   // その後は、新しい番号で続ける
-  await r.s.receive({ chat: null, items: [item(8), { seq: 10, id: "u10", user: true, text: "アプリから" }, item(11)], last: 11 });
-  expect(r.texts()).toEqual(["発言7001", "発言8", "アプリから", "発言11"]);
+  await r.s.receive({ chat: null, items: [item(8), { seq: 10, id: "u10", ref: "u10", user: true, app: true, text: "またアプリから" }, item(11)], last: 11 });
+  expect(r.texts()).toEqual(["発言7001", "アプリから", "返事", "発言8", "またアプリから", "発言11"]);
 });
 
 it("出せなかったものは見たことにせず、また試す", async () => {
@@ -473,7 +479,7 @@ it("0.4 が自前で組んだ選択肢を本体の選択肢に直し、目印を
   expect(r.removed).toEqual([]);
 });
 
-it("Muse アプリでのやりとりは出し、karakuri から送った発言と流した返事は出さない", async () => {
+it("Muse アプリでのやりとりは出し、karakuri から送った発言と流した返事は出さない。覚える前に送ったものも印で見分ける", async () => {
   const r = rig();
   await r.s.receive({ chat: null, items: [], last: 1 });
   await r.s.mine({ chat: null, ids: ["k1"], streamed: ["kr1"] });
@@ -482,14 +488,17 @@ it("Muse アプリでのやりとりは出し、karakuri から送った発言�
     chat: null,
     last: 9,
     items: [
-      { seq: 2, id: "a1", ref: "a1", user: true, text: "アプリから" },
-      { seq: 3, id: "assistant-msg-ar1", ref: "ar1", to: "a1", text: "アプリへの返事" },
+      { seq: 2, id: "a1", ref: "a1", user: true, app: true, text: "アプリから" },
+      { seq: 3, id: "assistant-msg-ar1", ref: "ar1", to: "a1", app: true, text: "アプリへの返事" },
+      // 覚える前に karakuri から送ったもの。印がないので出さない
+      { seq: 3.5, id: "k0", ref: "k0", user: true, text: "前に karakuri から" },
+      { seq: 3.6, id: "assistant-msg-kr0", ref: "kr0", to: "k0", text: "前の返事" },
       { seq: 4, id: "k1", ref: "k1", user: true, text: "karakuri から" },
       { seq: 5, id: "assistant-msg-kr1", ref: "kr1", to: "k1", text: "流した返事" },
       { seq: 6, id: "assistant-msg-kr1b", ref: "kr1b", to: "k1", text: "後から届いた報告" },
       { seq: 7, id: "k2", ref: "k2", user: true, text: "止めた発言" },
       { seq: 8, id: "assistant-msg-kr2", ref: "kr2", to: "k2", text: "止めた後の返事" },
-      { seq: 9, id: "a2", ref: "a2", user: true, text: "" },
+      { seq: 9, id: "a2", ref: "a2", user: true, app: true, text: "" },
     ],
   });
   expect(r.posted.map((p) => [p.text, p.asUser ?? false, p.sourceName])).toEqual([

@@ -8,15 +8,16 @@ from bridge import LinkSession, _dropped, image_type, spoken, stray, unseen, use
 NOW = 1_800_000_000_000
 
 
-def row(seq, role, mid, run=None, reply="", name=None, kind="message", ready=True, text="x", age=0):
+def row(seq, role, mid, run=None, reply="", name=None, kind="message", ready=True, text="x", age=0, app=False):
+    meta = {"message_kind": kind, "root_message_execution_id": run, "client_latitude": 1.5, **({"client_app_id": "1"} if app else {})}
     return {"seq": seq, "role": role, "message_id": mid, "reply_to_message_id": reply, "event_name": name or f"message.{role}",
             "display_text": text, "display_text_ready": ready, "occurred_at_ms": NOW - age,
-            "payload": {"visibility": "public", "metadata": {"message_kind": kind, "root_message_execution_id": run, "client_latitude": 1.5}}}
+            "payload": {"visibility": "public", "metadata": meta}}
 
 
 rows = [
     row(1, "user", "u1", "r1"), row(2, "assistant", "assistant-msg-r1", "r1"),              # 話しかけへの返事
-    row(3, "user", "v1"), row(4, "assistant", "a4", "v1"),                                  # 声での返事
+    row(3, "user", "v1", app=True), row(4, "assistant", "a4", "v1"),                        # Muse アプリでの声と、その返事
     row(5, "assistant", "assistant-msg-p1", "p1", "p1", text=" おはよう\x1b "),             # 自分から
     row(6, "assistant", "c1", None, "", "delta.presentation"),                              # 飾り
     row(7, "assistant", "assistant-msg-p1b", "p1", "assistant-msg-p1"),                     # 自分からの続き
@@ -28,6 +29,8 @@ items, last, odd = spoken(rows[::-1] + ["junk", {"seq": None}], NOW)
 assert [(i["seq"], i.get("user"), i.get("to")) for i in items] == [
     (1, True, None), (2, None, "u1"), (3, True, None), (4, None, "v1"), (5, None, None), (7, None, None), (9, None, "u1")] and last == 9, items
 assert items[0] == {"seq": 1, "id": "u1", "ref": "u1", "user": True, "text": "x"}, items[0]
+# Muse アプリで書いたもの（client_app_id がある）と、その返事に印を付ける
+assert [i["seq"] for i in items if i.get("app")] == [3, 4], items
 assert items[1]["ref"] == "r1" and items[4] == {"seq": 5, "id": "assistant-msg-p1", "text": "おはよう"}, items
 # 返事を待っている発言の手前で止める
 items, last, _ = spoken(rows, NOW, frozenset({"u1"}))

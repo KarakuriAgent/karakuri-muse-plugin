@@ -13,6 +13,8 @@ export interface SpokenItem {
   user?: true;
   /** 持ち主の発言への返事。その発言の番号 */
   to?: string;
+  /** Muse アプリで書いた持ち主の発言か、それへの返事 */
+  app?: true;
   /** 発言の番号（前置きを除いたもの） */
   ref?: string;
 }
@@ -179,13 +181,16 @@ export class Spoken {
     return this.queue;
   }
 
-  /** karakuri から送った発言と、画面に流した返事を除く。返事を流せなかった分と、後から届いた分は残す */
+  /**
+   * 持ち主の発言は、Muse アプリで書いたものだけ出す。その返事も出す。
+   * karakuri から送った発言への返事は、覚えている発言のうち、画面に流せなかった分と後から届いた分だけ出す
+   */
   private async shown(chat: string | null, items: SpokenItem[]): Promise<SpokenItem[]> {
     if (!items.some((i) => i.user || i.to)) return items;
     const mine = (await this.d.kv.get<Omit<Mine, "chat">[]>(mineKey(chat))) ?? [];
     return items.filter((i) => {
-      if (i.user) return !mine.some((m) => m.ids.includes(i.ref ?? i.id));
-      if (i.to) return !mine.some((m) => m.ids.includes(i.to!) && m.streamed.includes(i.ref ?? i.id));
+      if (i.user) return !!i.app && !mine.some((m) => m.ids.includes(i.ref ?? i.id));
+      if (i.to) return !!i.app || mine.some((m) => m.ids.includes(i.to!) && !m.streamed.includes(i.ref ?? i.id));
       return true;
     });
   }
@@ -224,7 +229,7 @@ export class Spoken {
     const rawKey = rawSeenKey(b.chat);
     let seen = await this.d.kv.get<number>(key);
     // Muse が履歴を作り直すと、番号が小さい方からやり直しになる（2026-12-26 に実物で起きた）。
-    // 見た位置より手前で履歴が終わっていたら、履歴に残っている分を、Muse から話しかけてきたものだけ出し直す。
+    // 見た位置より手前で履歴が終わっていたら、履歴に残っている分を出し直す。
     // 同じ発言は dedupeKey で 2 度出ない。対応していない型は出し直さない
     const renumbered = seen !== undefined && b.last > 0 && b.last < seen;
     if (renumbered) {
@@ -261,7 +266,7 @@ export class Spoken {
       await this.d.kv.set(rawKey, Math.max(rawSeen, b.last));
     } else {
       if ((await this.upgrade(b, botId)) && this.snapshot && !asked) void this.ask(this.snapshot);
-      for (const p of [...cards, ...(await this.toPosts(await this.shown(b.chat, b.items.filter((x) => x.seq > seen! && !(renumbered && (x.user || x.to)))), odd, b.chat))]) {
+      for (const p of [...cards, ...(await this.toPosts(await this.shown(b.chat, b.items.filter((x) => x.seq > seen!)), odd, b.chat))]) {
         if (this.stopped) return;
         const messageId = await this.post(botId, p);
         if (messageId && p.choices) await this.openChoice(b.chat, { seq: p.seq || b.last, botId, messageId, choices: p.choices, text: p.text });

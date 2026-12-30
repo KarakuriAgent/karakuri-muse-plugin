@@ -331,7 +331,9 @@ def spoken(events: list, now_ms: float, hold: set | frozenset = frozenset(), sen
     """履歴から、出す発言と、対応していない型のものを選ぶ。
 
     出す発言は、Muse が自分から言ったこと、持ち主の発言（user）、持ち主の発言への返事（to にその発言の番号）。
-    karakuri から送ったものかは、親が見分ける。本文が空の item は、文字がなくて出せないもの。
+    karakuri から送ったものかは、親が見分ける。Muse アプリで書いた発言には app を付ける。
+    アプリで書いた発言には client_app_id が付き、karakuri から送ったものにはない（2026-12-30 に実物で確かめた）。
+    その返事にも app を付ける。本文が空の item は、文字がなくて出せないもの。
     hold は、karakuri から送って返事を待っている発言。返事が終わるまで、その手前までを見たことにする。
     sending_since は、karakuri から送って、Muse がまだ受け付けていない発言を送り始めた時刻。
     その頃より後の持ち主の発言は、どちらから送ったものか分からないので、その手前で止める。
@@ -343,6 +345,7 @@ def spoken(events: list, now_ms: float, hold: set | frozenset = frozenset(), sen
     rows = sorted((e for e in events if isinstance(e, dict) and type(e.get("seq")) is int), key=lambda e: e["seq"])
     asked, items, odd, last = set(), [], [], 0
     owner: dict[str, str] = {}  # 実行の番号か発言の番号 → 持ち主の発言の番号
+    apps: set[str] = set()      # Muse アプリで書いた持ち主の発言の番号
 
     def part(e, key) -> dict:
         v = e.get(key)
@@ -354,6 +357,8 @@ def spoken(events: list, now_ms: float, hold: set | frozenset = frozenset(), sen
             asked |= {_bare_message_id(e.get("message_id")), _bare_message_id(run)}
             if uid := _bare_message_id(e.get("message_id")):
                 owner[uid] = uid
+                if part(part(e, "payload"), "metadata").get("client_app_id"):
+                    apps.add(uid)
                 if r := _bare_message_id(run):
                     owner.setdefault(r, uid)
     def keep(e, kind: str) -> None:
@@ -374,7 +379,8 @@ def spoken(events: list, now_ms: float, hold: set | frozenset = frozenset(), sen
             if uid and isinstance(e.get("message_id"), str):
                 text = e.get("display_text")
                 items.append({"seq": e["seq"], "id": e["message_id"], "ref": uid, "user": True,
-                              "text": visible(_strip_controls(text)).strip() if isinstance(text, str) else ""})
+                              "text": visible(_strip_controls(text)).strip() if isinstance(text, str) else "",
+                              **({"app": True} if uid in apps else {})})
         if e.get("role") != "user" and name != "message.assistant":
             keep(e, name if isinstance(name, str) and KIND.fullmatch(name) else "?")
         payload = part(e, "payload")
@@ -398,7 +404,8 @@ def spoken(events: list, now_ms: float, hold: set | frozenset = frozenset(), sen
             elif run and run == _bare_message_id(e.get("reply_to_message_id")) and run not in asked:
                 items.append({"seq": e["seq"], "id": e["message_id"], "text": text})
             elif to := owner.get(run or "") or owner.get(_bare_message_id(e.get("reply_to_message_id")) or ""):
-                items.append({"seq": e["seq"], "id": e["message_id"], "ref": _bare_message_id(e["message_id"]), "to": to, "text": text})
+                items.append({"seq": e["seq"], "id": e["message_id"], "ref": _bare_message_id(e["message_id"]), "to": to, "text": text,
+                              **({"app": True} if to in apps else {})})
         last = e["seq"]
     return items, last, odd
 
