@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 import type { Logger } from "@karakuri/plugin-sdk";
 import type { MuseImage } from "./images.js";
 import type { OddItem } from "./odd.js";
-import type { SpokenBatch, SpokenItem } from "./spoken.js";
+import type { Mine, SpokenBatch, SpokenItem } from "./spoken.js";
 import type { CommandResult, Commands, ToolLink } from "./tools.js";
 
 export type MuseState = "stopped" | "starting" | "unpaired" | "connecting" | "asleep" | "connected" | "error";
@@ -71,6 +71,8 @@ export interface ConnectionOptions {
   onChange?(status: MuseStatus, waiting: number): void;
   /** Muse が自分から言ったこと（見たことのあるものも混ざる） */
   onSpoken?(b: SpokenBatch): void;
+  /** karakuri から送って Muse が受け付けた発言の番号と、返事として流せた発言の番号 */
+  onMine?(m: Mine): void;
   /** Muse がコマンドを呼んだ */
   onCommand?(name: string, params: Record<string, unknown>): Promise<CommandResult>;
   /** コマンドの登録を、Muse が受け付けたか */
@@ -237,7 +239,7 @@ export class MuseConnection implements MuseTransport, ToolLink {
   }
 
   private receive(line: string): void {
-    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; odd?: OddItem[]; live?: OddItem[]; users?: SpokenBatch["users"]; url?: string; last?: number; call?: string; name?: string; params?: Record<string, unknown>; ok?: boolean; bytes?: number; limit?: number; data?: string };
+    let m: { id?: number; event?: string; state?: MuseState; muse?: string; error?: string; text?: string; sent?: Sent; rewritten?: boolean; chat?: string | null; items?: SpokenItem[]; odd?: OddItem[]; live?: OddItem[]; users?: SpokenBatch["users"]; url?: string; last?: number; call?: string; name?: string; params?: Record<string, unknown>; ok?: boolean; bytes?: number; limit?: number; data?: string; ids?: unknown; streamed?: unknown };
     try {
       m = JSON.parse(line);
     } catch {
@@ -249,6 +251,7 @@ export class MuseConnection implements MuseTransport, ToolLink {
       return;
     }
     if (m.event === "spoken" && Array.isArray(m.items)) return this.o.onSpoken?.({ chat: m.chat ?? null, items: m.items, last: m.last ?? 0, odd: Array.isArray(m.odd) ? m.odd : [], live: Array.isArray(m.live) ? m.live : [], users: Array.isArray(m.users) ? m.users : [] });
+    if (m.event === "mine" && Array.isArray(m.ids)) return this.o.onMine?.({ chat: m.chat ?? null, ids: strings(m.ids), streamed: strings(m.streamed) });
     if (m.event === "command" && m.call && m.name) return void this.answer(m.call, m.name, m.params ?? {});
     if (m.event === "registered") return this.o.onRegistered?.(m.ok === true);
     if (m.event === "measured" && m.id !== undefined) return this.sizes.get(m.id)?.(m.bytes === undefined || m.limit === undefined ? undefined : { bytes: m.bytes, limit: m.limit });
@@ -293,3 +296,5 @@ export class MuseConnection implements MuseTransport, ToolLink {
     this.o.onChange?.(this.current, this.waiting());
   }
 }
+
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);

@@ -9,6 +9,18 @@ export interface SpokenItem {
   id: string;
   /** 空なら、文字がなくて出せないもの */
   text: string;
+  /** 持ち主の発言。karakuri から送ったものでなければ、本人の発言として出す */
+  user?: true;
+  /** 持ち主の発言への返事。その発言の番号 */
+  to?: string;
+  /** 発言の番号（前置きを除いたもの） */
+  ref?: string;
+}
+/** karakuri から送って Muse が受け付けた発言の番号（ids）と、返事として流せた発言の番号（streamed） */
+export interface Mine {
+  chat: string | null;
+  ids: string[];
+  streamed: string[];
 }
 /** 橋が履歴から選んだもの。chat が null ならメインチャット */
 export interface SpokenBatch {
@@ -50,6 +62,10 @@ const seenKey = (chat: string | null) => `seen:${chat ?? "main"}`;
 const rawSeenKey = (chat: string | null) => `raw:${chat ?? "main"}`;
 const choicesKey = (chat: string | null) => `choices:${chat ?? "main"}`;
 const sentKey = (chat: string | null) => `sent:${chat ?? "main"}`;
+const mineKey = (chat: string | null) => `mine:${chat ?? "main"}`;
+/** Muse アプリで持ち主が書いた発言を出すときの、どこで書いたか */
+const APP = "Muse アプリ";
+const USER_EMPTY = "（文字のない発言です。Muse アプリで見てください）";
 const MAX_SENT = 200;
 const hashOf = (text: string) => createHash("sha256").update(text.trim()).digest("hex").slice(0, 16);
 const upgradedKey = (chat: string | null) => `upgraded:${chat ?? "main"}`;
@@ -92,6 +108,8 @@ interface Post extends View {
   seq: number;
   id: string;
   raw?: true;
+  /** Muse アプリで持ち主が書いた発言 */
+  user?: true;
 }
 
 export interface SpokenDeps {
@@ -150,6 +168,28 @@ export class Spoken {
       }));
   }
 
+  /** karakuri から送った発言を覚える。履歴に出てきたときに、出さないものを見分ける。届いた履歴と同じ列で処理する */
+  mine(m: Mine): Promise<void> {
+    this.queue = this.queue
+      .then(async () => {
+        const old = (await this.d.kv.get<Omit<Mine, "chat">[]>(mineKey(m.chat))) ?? [];
+        await this.d.kv.set(mineKey(m.chat), [...old, { ids: m.ids, streamed: m.streamed }].slice(-MAX_SENT));
+      })
+      .catch((e) => void this.d.logger.warn("muse message not remembered", { error: String(e) }));
+    return this.queue;
+  }
+
+  /** karakuri から送った発言と、画面に流した返事を除く。返事を流せなかった分と、後から届いた分は残す */
+  private async shown(chat: string | null, items: SpokenItem[]): Promise<SpokenItem[]> {
+    if (!items.some((i) => i.user || i.to)) return items;
+    const mine = (await this.d.kv.get<Omit<Mine, "chat">[]>(mineKey(chat))) ?? [];
+    return items.filter((i) => {
+      if (i.user) return !mine.some((m) => m.ids.includes(i.ref ?? i.id));
+      if (i.to) return !mine.some((m) => m.ids.includes(i.to!) && m.streamed.includes(i.ref ?? i.id));
+      return true;
+    });
+  }
+
   /** リアクションを、karakuri の同じ発言に付ける。見つからなければ false */
   private async react(chat: string | null, message: string | null | undefined, users: User[], reactions: string[]): Promise<boolean> {
     const at = message ? users.findIndex((u) => u.id === message) : -1;
@@ -181,8 +221,18 @@ export class Spoken {
   private async take(b: SpokenBatch, asked: boolean): Promise<void> {
     if (this.stopped) return;
     const key = seenKey(b.chat);
-    const seen = await this.d.kv.get<number>(key);
     const rawKey = rawSeenKey(b.chat);
+    let seen = await this.d.kv.get<number>(key);
+    // Muse が履歴を作り直すと、番号が小さい方からやり直しになる（2026-12-26 に実物で起きた）。
+    // 見た位置より手前で履歴が終わっていたら、履歴に残っている分を、Muse から話しかけてきたものだけ出し直す。
+    // 同じ発言は dedupeKey で 2 度出ない。対応していない型は出し直さない
+    const renumbered = seen !== undefined && b.last > 0 && b.last < seen;
+    if (renumbered) {
+      this.d.logger.warn("muse history renumbered", { chat: b.chat, seen, last: b.last });
+      seen = 0;
+      await this.d.kv.set(key, 0);
+      await this.d.kv.set(rawKey, b.last);
+    }
     // この番号がない古い版から上げたときは、履歴に残っている分も出す
     const rawSeen = seen === undefined ? b.last : ((await this.d.kv.get<number>(rawKey)) ?? 0);
     const odd = (b.odd ?? []).filter((o) => o.seq > rawSeen);
@@ -211,7 +261,7 @@ export class Spoken {
       await this.d.kv.set(rawKey, Math.max(rawSeen, b.last));
     } else {
       if ((await this.upgrade(b, botId)) && this.snapshot && !asked) void this.ask(this.snapshot);
-      for (const p of [...cards, ...(await this.toPosts(b.items.filter((x) => x.seq > seen), odd, b.chat))]) {
+      for (const p of [...cards, ...(await this.toPosts(await this.shown(b.chat, b.items.filter((x) => x.seq > seen! && !(renumbered && (x.user || x.to)))), odd, b.chat))]) {
         if (this.stopped) return;
         const messageId = await this.post(botId, p);
         if (messageId && p.choices) await this.openChoice(b.chat, { seq: p.seq || b.last, botId, messageId, choices: p.choices, text: p.text });
@@ -234,8 +284,10 @@ export class Spoken {
   }
 
   /** 出せたら、メッセージの ID を返す。もう出してあれば undefined */
-  private async post(botId: string, v: View & { id: string }, now = false): Promise<string | undefined> {
-    const r: PluginPostResult = await this.d.bots.post({ botId, sourceName: "Muse", text: v.text, dedupeKey: v.id, ...(v.card ? { card: v.card } : {}), ...(v.notice ? { notice: true as const } : {}), ...(now ? { now: true as const } : {}) });
+  private async post(botId: string, v: View & { id: string; user?: true }, now = false): Promise<string | undefined> {
+    const r: PluginPostResult = v.user
+      ? await this.d.bots.post({ botId, sourceName: APP, text: v.text, dedupeKey: v.id, asUser: true })
+      : await this.d.bots.post({ botId, sourceName: "Muse", text: v.text, dedupeKey: v.id, ...(v.card ? { card: v.card } : {}), ...(v.notice ? { notice: true as const } : {}), ...(now ? { now: true as const } : {}) });
     if (r.accepted) return r.messageId;
     if (r.reason !== "duplicate") throw new Refused(r.reason);
     return undefined;
@@ -255,6 +307,10 @@ export class Spoken {
       const id = `raw:${chat ?? "main"}:${seq}`;
       const view = o ? await show(o.type, o.data, this.d.image, this.d.file) : "quiet";
       const text = item && (item.text.length > MAX_POST ? `${item.text.slice(0, MAX_POST - 40)}\n\n（長いため、続きは Muse アプリで）` : item.text);
+      if (item?.user) {
+        push({ seq, id: item.id, text: text || USER_EMPTY, user: true });
+        continue;
+      }
       if (typeof view === "object") {
         if (!text) push({ ...view, seq, id: item?.id ?? id });
         // カードで見えるものは、文字では繰り返さない
@@ -466,7 +522,7 @@ export class Spoken {
 
   async forget(chat: string | null): Promise<void> {
     await this.queue;
-    for (const key of [seenKey, rawSeenKey, choicesKey, sentKey, upgradedKey]) await this.d.kv.delete(key(chat));
+    for (const key of [seenKey, rawSeenKey, choicesKey, sentKey, mineKey, upgradedKey]) await this.d.kv.delete(key(chat));
     this.live = this.live.filter((l) => l.chat !== chat);
     this.problems.delete(chat);
   }

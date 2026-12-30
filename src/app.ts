@@ -168,6 +168,7 @@ export class MuseApp {
       onCommand: async (name, params) => this.toolset?.run(name, params) ?? { ok: false, error: "karakuri is starting" },
       onRegistered: (ok) => this.toolset?.onRegistered(ok),
       onSpoken: (b) => void this.spoken?.receive(b),
+      onMine: (m) => void this.spoken?.mine(m),
       onChange: (s, waiting) => {
         sleep.update(s.state, waiting);
         this.d.onChange();

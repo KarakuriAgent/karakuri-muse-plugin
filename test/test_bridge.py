@@ -24,8 +24,21 @@ rows = [
     row(9, "assistant", "r1b", "r1", "r1"),                                                 # 持ち主の発言と結び付く
 ]
 items, last, odd = spoken(rows[::-1] + ["junk", {"seq": None}], NOW)
-assert [i["seq"] for i in items] == [5, 7] and last == 9, items
-assert items[0] == {"seq": 5, "id": "assistant-msg-p1", "text": "おはよう"}, items[0]
+# 持ち主の発言と、その返事も選ぶ。karakuri から送ったものかは、親が見分ける
+assert [(i["seq"], i.get("user"), i.get("to")) for i in items] == [
+    (1, True, None), (2, None, "u1"), (3, True, None), (4, None, "v1"), (5, None, None), (7, None, None), (9, None, "u1")] and last == 9, items
+assert items[0] == {"seq": 1, "id": "u1", "ref": "u1", "user": True, "text": "x"}, items[0]
+assert items[1]["ref"] == "r1" and items[4] == {"seq": 5, "id": "assistant-msg-p1", "text": "おはよう"}, items
+# 返事を待っている発言の手前で止める
+items, last, _ = spoken(rows, NOW, frozenset({"u1"}))
+assert items == [] and last == 0, (items, last)
+items, last, _ = spoken(rows, NOW, frozenset({"v1"}))
+assert [i["seq"] for i in items] == [1, 2] and last == 2, (items, last)
+# 受け付けを待っている間は、送り始めた頃より後の持ち主の発言の手前で止める
+items, last, _ = spoken(rows, NOW, frozenset(), NOW + 120_000)
+assert last == 9, last
+items, last, _ = spoken(rows, NOW, frozenset(), NOW)
+assert items == [] and last == 0, (items, last)
 
 assert [(o["seq"], o["type"]) for o in odd] == [(6, "delta.presentation")], odd
 assert odd[0]["shape"]["payload"]["metadata"]["client_latitude"] == "num" and "1.5" not in str(odd[0]["shape"])
@@ -189,6 +202,9 @@ async def main_chat() -> None:
     b.handle({"id": 1, "op": "chat", "session": None, "text": "やあ"})
     await asyncio.wait_for(asyncio.gather(*b.jobs.values()), 20)
     assert sent == [("やあ", None)] and out[-1] == {"id": 1, "event": "done", "text": "返事です", "rewritten": False}, out
+    # 返事の前に、karakuri から送った発言と、流した返事の番号を知らせる
+    assert out[-2] == {"event": "mine", "chat": None, "ids": ["u1"], "streamed": ["r1"]}, out
+    assert b.hold == {None: set()} and b.sending == {}, (b.hold, b.sending)
     jpeg = {"mime_type": "image/jpeg", "data_base64": "/9j/"}
     b.handle({"id": 3, "op": "chat", "session": None, "text": "これは？", "images": [jpeg]})
     await asyncio.wait_for(asyncio.gather(*b.jobs.values()), 20)

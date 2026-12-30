@@ -49,7 +49,6 @@ import logging
 import os
 import re
 import sys
-import tempfile
 import time
 import uuid
 from urllib.parse import quote
@@ -59,7 +58,7 @@ from musegadget import __version__, config, identity, tls
 from musegadget.link_client import (
     MAX_CONTROL_MESSAGE_BYTES, DeviceDescription, Header, HttpStreamError, LinkSession, Outcome, acknowledgement, check_image, encode_message,
 )
-from musegadget.muse_turn import _ACTIVITY_CODES, _TERMINAL_TASK_STATUSES, MuseTurn, _bare_message_id, _strip_controls
+from musegadget.muse_turn import _ACTIVITY_CODES, _TERMINAL_TASK_STATUSES, MuseTurn, _acknowledged_message_ids, _bare_message_id, _strip_controls
 from musegadget.service import (
     Service, _follow, _reply_text, _ReplyReader, _retrieve, _stream_problem, _wait_for_event,
 )
@@ -74,8 +73,7 @@ MAX_TEXT = 32_000
 MAX_HOLD_S = 6 * 3600
 HISTORY_LIMIT = 30
 NOT_READY_MS = 10 * 60_000
-# 調べるための一時的な書き出し。履歴の行の形だけを書き、本文は書かない
-TRACE_PATH = os.path.join(tempfile.gettempdir(), "karakuri-muse-rows.jsonl")
+SEND_SKEW_MS = 60_000  # Muse と Mac の時計のずれ
 REWATCH_S = (5, 300)
 MAX_WATCH = 8
 COMMAND_WAIT_S = 90
@@ -103,8 +101,11 @@ def send(session, chat_id: str | None, text: str, images: list[tuple[bytes, str]
     return session._post_chat({**body, "session_id": chat_id} if chat_id else body)
 
 
-async def chat(session, chat_id: str | None, text: str, on_ack, on_delta, images: list[tuple[bytes, str]]) -> dict:
-    """1 通送り、返事を届いた分から on_delta に渡す。送り直しはしない"""
+async def chat(session, chat_id: str | None, text: str, on_ack, on_delta, images: list[tuple[bytes, str]], streamed: set | None = None) -> dict:
+    """1 通送り、返事を届いた分から on_delta に渡す。送り直しはしない。
+
+    on_ack には、Muse が付けた発言の番号を渡す。返事を終えられたら、流した返事の番号を streamed に入れる
+    """
     reader = _ReplyReader(MuseTurn(chat_id))
     opened = asyncio.Event()
 
@@ -129,7 +130,11 @@ async def chat(session, chat_id: str | None, text: str, on_ack, on_delta, images
         result = sending.result()
         if not result.get("ok"):
             raise ChatError("no", f"Muse が断りました（HTTP {result.get('status')}）")
-        on_ack()
+        try:
+            ids = {i for i in map(_bare_message_id, _acknowledged_message_ids(acknowledgement(result))) if i}
+        except ValueError:
+            ids = set()
+        on_ack(ids)
         try:
             reader.acknowledge(acknowledgement(result), fresh=fresh)
         except ValueError as e:
@@ -148,6 +153,8 @@ async def chat(session, chat_id: str | None, text: str, on_ack, on_delta, images
                 on_delta(full[len(sent):])
                 sent = full
             if ended:
+                if streamed is not None:
+                    streamed.update(i for i in map(_bare_message_id, turn.replies) if i)
                 # 目印だけに書き直されたときは、流した分をそのまま返事とする
                 return {"text": full or sent, "rewritten": bool(full) and full != sent}
             if follower.done():
@@ -320,10 +327,14 @@ def _chat_event(line: bytes) -> dict | None:
 LinkSession._chat_event = staticmethod(_chat_event)
 
 
-def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
-    """履歴から、Muse が自分から言ったことと、対応していない型のものを選ぶ。
+def spoken(events: list, now_ms: float, hold: set | frozenset = frozenset(), sending_since: float | None = None) -> tuple[list[dict], int, list[dict]]:
+    """履歴から、出す発言と、対応していない型のものを選ぶ。
 
-    本文が空の item は、文字がなくて出せないもの。
+    出す発言は、Muse が自分から言ったこと、持ち主の発言（user）、持ち主の発言への返事（to にその発言の番号）。
+    karakuri から送ったものかは、親が見分ける。本文が空の item は、文字がなくて出せないもの。
+    hold は、karakuri から送って返事を待っている発言。返事が終わるまで、その手前までを見たことにする。
+    sending_since は、karakuri から送って、Muse がまだ受け付けていない発言を送り始めた時刻。
+    その頃より後の持ち主の発言は、どちらから送ったものか分からないので、その手前で止める。
 
     自分から言ったものは、返信先（reply_to_message_id）が実行の番号と同じになる。
     話しかけられての返事は、返信先が空で、実行の番号が持ち主の発言と結び付く（2026-12-23 に実物で確かめた）。
@@ -331,6 +342,7 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
     """
     rows = sorted((e for e in events if isinstance(e, dict) and type(e.get("seq")) is int), key=lambda e: e["seq"])
     asked, items, odd, last = set(), [], [], 0
+    owner: dict[str, str] = {}  # 実行の番号か発言の番号 → 持ち主の発言の番号
 
     def part(e, key) -> dict:
         v = e.get(key)
@@ -340,6 +352,10 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
         if e.get("role") == "user":
             run = part(part(e, "payload"), "metadata").get("root_message_execution_id")
             asked |= {_bare_message_id(e.get("message_id")), _bare_message_id(run)}
+            if uid := _bare_message_id(e.get("message_id")):
+                owner[uid] = uid
+                if r := _bare_message_id(run):
+                    owner.setdefault(r, uid)
     def keep(e, kind: str) -> None:
         at, mid = e.get("occurred_at_ms"), e.get("message_id")
         odd.append({"seq": e["seq"], "id": mid[:200] if isinstance(mid, str) else "", "type": kind,
@@ -347,6 +363,18 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
 
     for e in rows:
         name = e.get("event_name")
+        if e.get("role") == "user":
+            uid = _bare_message_id(e.get("message_id"))
+            run = _bare_message_id(part(part(e, "payload"), "metadata").get("root_message_execution_id"))
+            at = e.get("occurred_at_ms")
+            if (uid and uid in hold) or (run and run in hold):
+                break
+            if sending_since is not None and (type(at) not in (int, float) or at >= sending_since - SEND_SKEW_MS):
+                break
+            if uid and isinstance(e.get("message_id"), str):
+                text = e.get("display_text")
+                items.append({"seq": e["seq"], "id": e["message_id"], "ref": uid, "user": True,
+                              "text": visible(_strip_controls(text)).strip() if isinstance(text, str) else ""})
         if e.get("role") != "user" and name != "message.assistant":
             keep(e, name if isinstance(name, str) and KIND.fullmatch(name) else "?")
         payload = part(e, "payload")
@@ -365,40 +393,14 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
                 keep(e, f"message:{kind if isinstance(kind, str) and KIND.fullmatch(kind) else '?'}")
             elif public and kind == "message" and (extra or not text):
                 keep(e, f"message+{extra or 'empty'}")
-            if (run and run == _bare_message_id(e.get("reply_to_message_id")) and run not in asked
-                    and kind == "message" and public and isinstance(e.get("message_id"), str)):
+            if not (kind == "message" and public and isinstance(e.get("message_id"), str)):
+                pass
+            elif run and run == _bare_message_id(e.get("reply_to_message_id")) and run not in asked:
                 items.append({"seq": e["seq"], "id": e["message_id"], "text": text})
+            elif to := owner.get(run or "") or owner.get(_bare_message_id(e.get("reply_to_message_id")) or ""):
+                items.append({"seq": e["seq"], "id": e["message_id"], "ref": _bare_message_id(e["message_id"]), "to": to, "text": text})
         last = e["seq"]
     return items, last, odd
-
-
-def trace(chat_id, events: list, after: int) -> int:
-    """after より新しい行の形を TRACE_PATH に足す。書けなくても止めない"""
-    def part(e, key) -> dict:
-        v = e.get(key)
-        return v if isinstance(v, dict) else {}
-
-    rows = sorted((e for e in events if isinstance(e, dict) and type(e.get("seq")) is int and e["seq"] > after),
-                  key=lambda e: e["seq"])
-    if not rows:
-        return after
-    try:
-        with open(TRACE_PATH, "a", encoding="utf-8") as f:
-            for e in rows:
-                payload, meta = part(e, "payload"), part(part(e, "payload"), "metadata")
-                text = e.get("display_text")
-                f.write(json.dumps({
-                    "chat": chat_id, "seq": e["seq"], "at": e.get("occurred_at_ms"),
-                    "role": e.get("role"), "event": e.get("event_name"), "kind": meta.get("message_kind"),
-                    "visibility": payload.get("visibility"), "ready": e.get("display_text_ready"),
-                    "id": e.get("message_id"), "reply_to": e.get("reply_to_message_id"),
-                    "run": meta.get("root_message_execution_id"),
-                    "len": len(text) if isinstance(text, str) else None,
-                    "keys": sorted(e), "payload_keys": sorted(payload), "meta_keys": sorted(meta),
-                }, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
-    return rows[-1]["seq"]
 
 
 class Bridge(Service):
@@ -416,6 +418,8 @@ class Bridge(Service):
         self.ended: asyncio.Event | None = None
         self.renewing: asyncio.Task | None = None
         self.talking = 0                  # 送ってから返事が終わるまでの発言
+        self.sending: dict[str | None, float] = {}  # チャットごとの、Muse が受け付ける前の発言を送り始めた時刻（ミリ秒）
+        self.hold: dict[str | None, set[str]] = {}  # チャットごとの、返事を待っている発言の番号
         self.calls: dict[str, concurrent.futures.Future] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
 
@@ -618,10 +622,7 @@ class Bridge(Service):
         if not isinstance(events, list):
             raise ValueError(f"history: HTTP {r['status']}")
         # 履歴には位置情報なども入っている。渡すのは本文と番号と、対応していない型のデータだけ
-        traced = getattr(self, "traced", {})
-        self.traced = traced
-        traced[chat_id] = trace(chat_id, events, traced.get(chat_id, 0))
-        items, last, odd = spoken(events, time.time() * 1000)
+        items, last, odd = spoken(events, time.time() * 1000, frozenset(self.hold.get(chat_id, ())), self.sending.get(chat_id))
         live = unseen(strays, events, odd)
         strays.clear()  # 上の取り出しからここまで await がないので、取りこぼさない
         if last or not events or live:
@@ -668,10 +669,15 @@ class Bridge(Service):
     async def _chat(self, rid, chat_id: str | None, text: str, hold_s: float, images: list[tuple[bytes, str]]) -> None:
         until = time.monotonic() + hold_s
         acked = started = False
+        ids: set[str] = set()
+        streamed: set[str] = set()
 
-        def on_ack() -> None:
+        def on_ack(got: set[str]) -> None:
             nonlocal acked
             acked = True
+            ids.update(got)
+            self.sending.pop(chat_id, None)
+            self.hold.setdefault(chat_id, set()).update(got)
             self.emit({"id": rid, "event": "ack"})
 
         try:
@@ -687,12 +693,21 @@ class Bridge(Service):
                     raise ChatError("no", "Muse につながりませんでした")
                 started = True
                 self.talking += 1
+                self.sending[chat_id] = time.time() * 1000
                 try:
                     self.emit({"id": rid, "event": "sending"})
                     r = await chat(session, chat_id, text, on_ack,
-                                   lambda t: self.emit({"id": rid, "event": "delta", "text": t}), images)
+                                   lambda t: self.emit({"id": rid, "event": "delta", "text": t}), images, streamed)
                 finally:
                     self.talking -= 1
+                    self.sending.pop(chat_id, None)
+                    if chat_id in self.hold:
+                        self.hold[chat_id] -= ids
+                    # 返事を流せなかった分は、見張りが履歴から出す。親が見分けられるよう、先に知らせる
+                    if ids:
+                        self.emit({"event": "mine", "chat": chat_id, "ids": sorted(ids), "streamed": sorted(streamed)})
+                    if chat_id in self.watches:
+                        self.watches[chat_id][1].set()
             self.emit({"id": rid, "event": "done", **r})
         except ChatError as e:
             self.emit({"id": rid, "event": "error", "sent": e.sent, "error": str(e)})
