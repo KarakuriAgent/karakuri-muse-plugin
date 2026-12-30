@@ -49,6 +49,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
 import uuid
 from urllib.parse import quote
@@ -73,6 +74,8 @@ MAX_TEXT = 32_000
 MAX_HOLD_S = 6 * 3600
 HISTORY_LIMIT = 30
 NOT_READY_MS = 10 * 60_000
+# 調べるための一時的な書き出し。履歴の行の形だけを書き、本文は書かない
+TRACE_PATH = os.path.join(tempfile.gettempdir(), "karakuri-muse-rows.jsonl")
 REWATCH_S = (5, 300)
 MAX_WATCH = 8
 COMMAND_WAIT_S = 90
@@ -369,6 +372,35 @@ def spoken(events: list, now_ms: float) -> tuple[list[dict], int, list[dict]]:
     return items, last, odd
 
 
+def trace(chat_id, events: list, after: int) -> int:
+    """after より新しい行の形を TRACE_PATH に足す。書けなくても止めない"""
+    def part(e, key) -> dict:
+        v = e.get(key)
+        return v if isinstance(v, dict) else {}
+
+    rows = sorted((e for e in events if isinstance(e, dict) and type(e.get("seq")) is int and e["seq"] > after),
+                  key=lambda e: e["seq"])
+    if not rows:
+        return after
+    try:
+        with open(TRACE_PATH, "a", encoding="utf-8") as f:
+            for e in rows:
+                payload, meta = part(e, "payload"), part(part(e, "payload"), "metadata")
+                text = e.get("display_text")
+                f.write(json.dumps({
+                    "chat": chat_id, "seq": e["seq"], "at": e.get("occurred_at_ms"),
+                    "role": e.get("role"), "event": e.get("event_name"), "kind": meta.get("message_kind"),
+                    "visibility": payload.get("visibility"), "ready": e.get("display_text_ready"),
+                    "id": e.get("message_id"), "reply_to": e.get("reply_to_message_id"),
+                    "run": meta.get("root_message_execution_id"),
+                    "len": len(text) if isinstance(text, str) else None,
+                    "keys": sorted(e), "payload_keys": sorted(payload), "meta_keys": sorted(meta),
+                }, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return rows[-1]["seq"]
+
+
 class Bridge(Service):
     """SDK の Service に、標準入出力の中継を足したもの"""
 
@@ -586,6 +618,9 @@ class Bridge(Service):
         if not isinstance(events, list):
             raise ValueError(f"history: HTTP {r['status']}")
         # 履歴には位置情報なども入っている。渡すのは本文と番号と、対応していない型のデータだけ
+        traced = getattr(self, "traced", {})
+        self.traced = traced
+        traced[chat_id] = trace(chat_id, events, traced.get(chat_id, 0))
         items, last, odd = spoken(events, time.time() * 1000)
         live = unseen(strays, events, odd)
         strays.clear()  # 上の取り出しからここまで await がないので、取りこぼさない
